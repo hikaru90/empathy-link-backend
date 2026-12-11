@@ -1,27 +1,17 @@
 /**
- * Qwen embeddings via an OpenAI-compatible /embeddings endpoint.
+ * Qwen3 embeddings via OpenRouter's OpenAI-compatible /embeddings endpoint.
+ * Dimensions default to 768 to match the existing pgvector columns. Vectors from a
+ * different model are not comparable with old ones, so run
+ * scripts/reembed-embeddings.ts once after switching models.
  *
- * OpenRouter does not serve embeddings, so this module points at an embeddings
- * provider directly. Default is Alibaba DashScope (international), whose
- * text-embedding-v4 model is Qwen3-Embedding and supports the `dimensions`
- * parameter. Dimensions default to 768 to match the existing pgvector columns,
- * so no schema migration is needed - but vectors from a different model are not
- * comparable with old ones, so run scripts/reembed-embeddings.ts once after
- * switching providers/models.
- *
- * Env:
- *   EMBEDDINGS_BASE_URL   (default: https://dashscope-intl.aliyuncs.com/compatible-mode/v1)
- *   EMBEDDINGS_API_KEY    (required; no fallback to OpenRouter - different service)
- *   EMBEDDINGS_MODEL      (default: text-embedding-v4; e.g. Qwen/Qwen3-Embedding-8B on SiliconFlow)
- *   EMBEDDINGS_DIMENSIONS (default: 768)
+ * Env: OPENROUTER_API_KEY, EMBEDDINGS_MODEL (default qwen/qwen3-embedding-8b),
+ *      EMBEDDINGS_DIMENSIONS (default 768)
  */
 
-import 'dotenv/config';
+import { OPENROUTER_BASE_URL, getApiKey } from './llm.js';
 
-const EMBEDDINGS_BASE_URL = (process.env.EMBEDDINGS_BASE_URL || 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1').replace(/\/$/, '');
-const EMBEDDINGS_MODEL = process.env.EMBEDDINGS_MODEL || 'text-embedding-v4';
+const EMBEDDINGS_MODEL = process.env.EMBEDDINGS_MODEL || 'qwen/qwen3-embedding-8b';
 const EMBEDDINGS_DIMENSIONS = Number(process.env.EMBEDDINGS_DIMENSIONS || 768);
-// DashScope accepts at most 10 input texts per request
 const EMBEDDINGS_BATCH_SIZE = 10;
 
 export function getEmbeddingModel(): string {
@@ -32,16 +22,8 @@ export function getEmbeddingDimensions(): number {
 	return EMBEDDINGS_DIMENSIONS;
 }
 
-function getApiKey(): string {
-	const apiKey = process.env.EMBEDDINGS_API_KEY;
-	if (!apiKey) {
-		throw new Error('EMBEDDINGS_API_KEY environment variable is required');
-	}
-	return apiKey;
-}
-
 async function embedBatch(texts: string[]): Promise<number[][]> {
-	const response = await fetch(`${EMBEDDINGS_BASE_URL}/embeddings`, {
+	const response = await fetch(`${OPENROUTER_BASE_URL}/embeddings`, {
 		method: 'POST',
 		headers: {
 			'Authorization': `Bearer ${getApiKey()}`,
