@@ -3,25 +3,25 @@ npm install
 npm run dev
 ```
 
-```
-open http://localhost:4000
-```
 
 ## Authentication (local via Tailscale + production)
 
+### Unified baseline
+- **One canonical public API URL** in server env: **`BETTER_AUTH_URL`** (must match the Expo app’s **`EXPO_PUBLIC_BACKEND`**).
+- **CORS** and Better Auth **`trustedOrigins`** share the same rules in [`src/lib/auth-origins.ts`](src/lib/auth-origins.ts). Optional extra origins: **`TRUSTED_ORIGIN_EXTRA`** (comma-separated). Verbose logs: **`AUTH_DEBUG=1`**.
+- In development, **`resolvePublicApiUrl()`** may also use legacy **`TAILSCALE_BACKEND_URL`** or **`BACKEND_URL`** if `BETTER_AUTH_URL` is unset (see that file).
+
 ### Environments
-- **Local (devices via Tailscale)**: run the backend normally, but access it from real devices using your stable Tailscale HTTPS URL, e.g. `https://<your-host>.ts.net`.
-- **Production**: backend runs at `https://fsowkw4soogsgw08c0o8w8ws.clustercluster.de`.
+- **Local (Tailscale / LAN)**: Set **`BETTER_AUTH_URL`** to the exact HTTPS origin where this server is reached (include non-default port if used). Same value as **`EXPO_PUBLIC_BACKEND`** in the Expo app.
+- **Production (Coolify)**: Use the HTTPS origin Coolify assigns where **`/api/*`** reaches this service and the web app is served (single hostname when configured that way). Set **`BETTER_AUTH_URL`** to that origin.
 
 ### OAuth redirect URIs (Google/Apple)
-OAuth providers must allow the **backend callback URL**, not the app URL:
+Register the **exact** callback URL for the API origin (not a different host than `BETTER_AUTH_URL`):
 
-- `<backendOrigin>/api/auth/callback/google`
-- `<backendOrigin>/api/auth/callback/apple`
+- `{BETTER_AUTH_URL}/api/auth/callback/google`
+- `{BETTER_AUTH_URL}/api/auth/callback/apple`
 
-Examples:
-- Dev (Tailscale): `https://<your-host>.ts.net/api/auth/callback/google`
-- Prod: `https://fsowkw4soogsgw08c0o8w8ws.clustercluster.de/api/auth/callback/google`
+Example (prod API host): `https://fsowkw4soogsgw08c0o8w8ws.clustercluster.de/api/auth/callback/google`
 
 ### Native (Expo iOS/Android) social sign-in requirement
 Native social login uses the Expo authorization proxy route from `@better-auth/expo`:
@@ -52,8 +52,6 @@ npm run build:all
 ```bash
 # Start backend (serves dashboard at root)
 npm run dev
-
-# Dashboard will be available at http://localhost:4000
 ```
 
 ### Dashboard Development

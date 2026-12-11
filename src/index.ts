@@ -7,10 +7,13 @@ import { cors } from "hono/cors";
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { auth } from './lib/auth.js';
+import { authDebug, resolveCorsOrigin } from './lib/auth-origins.js';
 import ai from './routes/ai.js';
 import analyses from './routes/analyses.js';
 import analytics from './routes/analytics.js';
 import bullshift from './routes/bullshift.js';
+import couple from './routes/couple.js';
+import fight from './routes/fight.js';
 import data from './routes/data.js';
 import feedback from './routes/feedback.js';
 import garden from './routes/garden.js';
@@ -24,6 +27,7 @@ import stats from './routes/stats.js';
 import streaks from './routes/streaks.js';
 import testRuns from './routes/test-runs.js';
 import test from './routes/test.js';
+import transcribe from './routes/transcribe.js';
 import user from './routes/user.js';
 import emailTemplates from './routes/email-templates.js';
 import type { Env } from './types/hono.js';
@@ -35,31 +39,9 @@ const app = new Hono<Env>()
 
 app.use('/*', cors({
   origin: (origin) => {
-    const allowedOrigins = [
-      'http://localhost:8081',
-      'http://localhost:4000', // Dashboard (served by backend)
-      'https://expo.clustercluster.de', // Production frontend
-    ];
-    if (!origin) {
-      console.log('[Auth Debug] CORS: no origin header');
-      return null;
-    }
-    if (allowedOrigins.includes(origin)) return origin;
-    // Check if origin matches localhost on any port
-    if (/^http:\/\/localhost:\d+$/.test(origin)) return origin;
-    // Check if origin matches local network IP pattern on any port
-    if (/^http:\/\/192\.168\.\d+\.\d+:\d+$/.test(origin)) return origin;
-    // Android emulator: 10.0.2.2 is the host machine from the emulator
-    if (/^https?:\/\/10\.0\.2\.2(:\d+)?$/.test(origin)) {
-      console.log('[Auth Debug] CORS: allowing Android emulator origin', { origin });
-      return origin;
-    }
-    // Tailscale / Android emulator: allow .ts.net origins for login debugging
-    if (/^https?:\/\/[^/]+\.ts\.net(:\d+)?$/.test(origin)) {
-      console.log('[Auth Debug] CORS: allowing Tailscale origin', { origin });
-      return origin;
-    }
-    console.log('[Auth Debug] CORS: rejected origin (not in allowlist)', { origin });
+    // No Origin is normal for top-level navigations (e.g. OAuth redirect to /api/auth/error).
+    const resolved = resolveCorsOrigin(origin);
+    if (resolved) return resolved;
     return null;
   },
   credentials: true,
@@ -174,18 +156,12 @@ app.on(["POST", "GET", "OPTIONS"], "/api/auth/*", async (c) => {
 		const url = new URL(req.url);
 		const origin = req.headers.get('origin');
 		const cookie = req.headers.get('cookie');
-		console.log(`[Auth Debug] Incoming ${req.method} ${url.pathname}${url.search}`, {
+		authDebug(`Incoming ${req.method} ${url.pathname}${url.search}`, {
 			origin: origin ?? '(none)',
 			hasCookie: !!cookie,
 			cookieLength: cookie?.length ?? 0,
 		});
 
-		// redirect_uri_mismatch: add the logged URI to Google Cloud Console → Credentials → OAuth 2.0 Client → Authorized redirect URIs
-		if (url.pathname.includes('sign-in/social') || url.pathname.includes('expo-authorization-proxy')) {
-			const callbackUri = `${url.origin}/api/auth/callback/google`;
-			console.log('[Auth Debug] Google redirect_uri for this request (add to Google Console if you get redirect_uri_mismatch):', callbackUri);
-		}
-		
 		// better-call requires a JSON body for POST; sign-out sends empty body by default
 		let finalReq = req;
 		if (req.method === 'POST' && req.url.endsWith('/sign-out')) {
@@ -210,10 +186,19 @@ app.on(["POST", "GET", "OPTIONS"], "/api/auth/*", async (c) => {
 			publicUrl.host = host;
 			finalReq = new Request(publicUrl.toString(), finalReq);
 		}
+
+		// redirect_uri_mismatch: add logged URI to Google Cloud Console → OAuth 2.0 Client → Authorized redirect URIs
+		const finalUrl = new URL(finalReq.url);
+		if (finalUrl.pathname.includes('sign-in/social') || finalUrl.pathname.includes('expo-authorization-proxy')) {
+			authDebug(
+				'Google redirect_uri for this request (add to Google Console if redirect_uri_mismatch)',
+				`${finalUrl.origin}/api/auth/callback/google`
+			);
+		}
 		
 		const response = await auth.handler(finalReq);
 
-		console.log(`[Auth Debug] Response ${url.pathname}`, { status: response?.status, statusText: response?.statusText });
+		authDebug(`Response ${url.pathname}`, { status: response?.status, statusText: response?.statusText });
 
 		// Debug 403 on login (e.g. Tailscale funnel / Android emulator)
 		if (response && response.status === 403) {
@@ -225,7 +210,7 @@ app.on(["POST", "GET", "OPTIONS"], "/api/auth/*", async (c) => {
 				const ct = cloned.headers.get('content-type') ?? '';
 				body = ct.includes('json') ? await cloned.json() : await cloned.text();
 			} catch (_) {}
-			console.log('[Auth Debug] 403 Forbidden on auth route', {
+			authDebug('403 Forbidden on auth route', {
 				pathname,
 				isSignIn,
 				method: req.method,
@@ -237,10 +222,10 @@ app.on(["POST", "GET", "OPTIONS"], "/api/auth/*", async (c) => {
 		}
 
 		if (url.pathname.includes('/verify-email')) {
-			console.log('[Backend Auth Debug] verify-email response status:', response?.status);
+			authDebug('verify-email response status', response?.status);
 			if (response) {
 				const headers = Object.fromEntries(response.headers.entries());
-				console.log('[Backend Auth Debug] verify-email response headers:', {
+				authDebug('verify-email response headers', {
 					'set-cookie': !!headers['set-cookie'],
 					'content-type': headers['content-type'],
 					'location': headers['location']
@@ -249,7 +234,7 @@ app.on(["POST", "GET", "OPTIONS"], "/api/auth/*", async (c) => {
 				if (headers['content-type']?.includes('application/json')) {
 					const clonedRes = response.clone();
 					const body = await clonedRes.json();
-					console.log('[Backend Auth Debug] verify-email response body:', JSON.stringify(body, null, 2));
+					authDebug('verify-email response body', JSON.stringify(body, null, 2));
 				}
 			}
 		}
@@ -353,7 +338,7 @@ app.on(["POST", "GET", "OPTIONS"], "/api/auth/*", async (c) => {
 app.use('/api/*', async (c: Context<Env>, next) => {
   const session = await auth.api.getSession({ headers: c.req.raw.headers });
   const hasSession = !!session;
-  console.log('[Auth Debug] getSession', {
+  authDebug('getSession', {
     path: c.req.path,
     hasSession,
     userId: session?.user?.id,
@@ -365,7 +350,7 @@ app.use('/api/*', async (c: Context<Env>, next) => {
     const origin = c.req.raw.headers.get('origin') ?? '';
     const isLikelyTunnel = /^http:\/\/localhost:\d+$/.test(origin) && (!cookie || cookie.length === 0);
     if (isLikelyTunnel && !/^Bearer\s+/i.test(authHeader ?? '')) {
-      console.warn('[Auth Debug] No session and no cookies/Bearer with Origin localhost — when the backend is behind a tunnel, use the Bearer token: after sign-in read set-auth-token from response headers, then send Authorization: Bearer <token> on API requests.');
+      authDebug('No session and no cookies/Bearer with Origin localhost — use Bearer token after sign-in when API is on a tunnel', { origin });
     }
   }
   if (session) {
@@ -381,9 +366,12 @@ app.route('/api/messages', messages);
 app.route('/api/garden', garden);
 app.route('/api/reminders', reminders);
 app.route('/api/ai', ai);
+app.route('/api/ai', transcribe);
 app.route('/api/ai/bullshift', bullshift);
 app.route('/api/stats', stats);
 app.route('/api/data', data);
+app.route('/api/couple', couple);
+app.route('/api/couple/fight', fight);
 app.route('/api/streaks', streaks);
 app.route('/api/analyses', analyses);
 app.route('/api/learn', learn);

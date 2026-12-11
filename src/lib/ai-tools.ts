@@ -3,35 +3,31 @@
  * Adapted from empathy-link to use PostgreSQL instead of PocketBase
  */
 
-import { GoogleGenAI, Type } from '@google/genai';
-import { and, desc, eq, gte, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import {
 	analyses as analysesTable,
 	chats as chatsTable,
 	feelings as feelingsTable,
 	needs as needsTable,
+	people as peopleTable,
 	user as userTable
 } from '../../drizzle/schema.js';
 import { decryptChatHistory, type HistoryEntry } from './encryption.js';
 import { getExpiryDate, classifyMemoryType } from './memory.js';
 import { searchNVCKnowledge, type NVCKnowledgeEntry } from './nvc-knowledge.js';
+import { chatCompleteJson, MODEL_CHAT, MODEL_FAST } from './llm.js';
+import { generateEmbedding } from './embeddings.js';
+import {
+	linkMemoryToNeed,
+	linkMemoryToPerson,
+	upsertLink,
+	upsertNeedVertex,
+	upsertPersonVertex,
+	type LinkKind
+} from './graph.js';
 
 const db = drizzle(process.env.DATABASE_URL!);
-
-// Initialize Gemini AI client
-let aiClient: GoogleGenAI | null = null;
-
-function getAiClient(): GoogleGenAI {
-	if (!aiClient) {
-		const apiKey = process.env.GEMINI_API_KEY;
-		if (!apiKey) {
-			throw new Error('GEMINI_API_KEY environment variable is required');
-		}
-		aiClient = new GoogleGenAI({ apiKey });
-	}
-	return aiClient;
-}
 
 // Type definitions for analysis response
 export interface AnalysisResponse {
@@ -49,12 +45,30 @@ export interface AnalysisResponse {
 }
 
 // Type definitions for memory extraction
+export interface NewPersonExtraction {
+	name: string;
+	relationshipType: string;
+}
+
+export interface RelationshipExtraction {
+	personA: string;
+	personB: string;
+	kind: string;
+	note: string;
+}
+
 export interface MemoryExtraction {
 	aspectType: 'identity' | 'emotion' | 'relationship' | 'value';
 	key: string;
 	value: string;
 	confidence: 'speculative' | 'likely' | 'certain';
 	personName?: string | null;
+	/** Id of a known person (matched via the BEKANNTE PERSONEN list); empty string if not resolvable/not applicable. */
+	personId?: string;
+	/** A person not yet known to the system; null if not applicable. */
+	newPerson?: NewPersonExtraction | null;
+	/** Needs the user explicitly expresses in this memory (validated against the needs table). */
+	needs?: string[];
 }
 
 // Type definitions for NVC component extraction from individual messages
@@ -69,16 +83,16 @@ export interface NVCMessageExtraction {
  * Flexible matching function for feelings/needs validation
  * Handles cases where AI splits comma-separated entries (e.g., "Würdigung, Wertschätzung" -> ["Würdigung", "Wertschätzung"])
  */
-function findFlexibleMatch(
+function findFlexibleMatch<T extends { nameDE: string }>(
 	extracted: string,
-	records: Array<{ nameDE: string }>
-): { nameDE: string } | undefined {
+	records: T[]
+): T | undefined {
 	const extractedLower = extracted.toLowerCase().trim();
-	
+
 	// 1. Try exact match first
 	let match = records.find(r => r.nameDE.toLowerCase() === extractedLower);
 	if (match) return match;
-	
+
 	// 2. Try matching if database entry contains the extracted value (or vice versa)
 	// This handles cases like: DB has "Wertschätzung, Würdigung", extracted is "Würdigung"
 	match = records.find(r => {
@@ -87,7 +101,7 @@ function findFlexibleMatch(
 		return dbNameLower.includes(extractedLower) || extractedLower.includes(dbNameLower);
 	});
 	if (match) return match;
-	
+
 	// 3. Handle comma-separated values: split DB entries and check if any part matches
 	// This handles cases where DB has "Wertschätzung, Würdigung" and we extract "Würdigung"
 	match = records.find(r => {
@@ -95,13 +109,13 @@ function findFlexibleMatch(
 		return dbParts.includes(extractedLower);
 	});
 	if (match) return match;
-	
+
 	return undefined;
 }
 
 /**
  * Extract NVC components (observation, feelings, needs, request) from a single user message
- * Uses low-cost gemini-2.5-flash model and validates against database
+ * Uses the fast model and validates against database
  */
 export async function extractNVCFromMessage(
 	message: string,
@@ -110,8 +124,6 @@ export async function extractNVCFromMessage(
 	console.log('🔍 Extracting NVC components from message:', message.substring(0, 50) + '...');
 
 	try {
-		const ai = getAiClient();
-
 		// Fetch feelings and needs lists from database for validation
 		const feelingsRecords = await db.select().from(feelingsTable);
 		const needsRecords = await db.select().from(needsTable);
@@ -128,28 +140,29 @@ export async function extractNVCFromMessage(
 
 		// Create response schema for NVC extraction
 		const responseSchema = {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				observation: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'ONLY extract if user explicitly stated a factual observation without evaluation. Leave EMPTY if not explicitly named. Must be NVC-compliant: factual, without judgment or interpretation.'
 				},
 				feelings: {
-					type: Type.ARRAY,
-					items: { type: Type.STRING },
+					type: 'array',
+					items: { type: 'string' },
 					description: `ONLY extract feelings explicitly named by the user from this list: ${feelingsList}. Return EMPTY array if no feelings were explicitly stated. Do NOT guess or infer. Feelings must match NVC definition: emotions that arise from needs being met or unmet.`
 				},
 				needs: {
-					type: Type.ARRAY,
-					items: { type: Type.STRING },
+					type: 'array',
+					items: { type: 'string' },
 					description: `ONLY extract needs explicitly named by the user from this list: ${needsList}. Return EMPTY array if no needs were explicitly stated. Do NOT guess or infer. Needs must match NVC definition: universal human needs (not strategies or wants).`
 				},
 				request: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'ONLY extract if user explicitly formulated a request (actionable, specific). Leave EMPTY if no explicit request was stated. Must be NVC-compliant: clear, doable, without demand.'
 				}
 			},
-			required: ['observation', 'feelings', 'needs', 'request']
+			required: ['observation', 'feelings', 'needs', 'request'],
+			additionalProperties: false
 		};
 
 		// Create system instruction
@@ -188,76 +201,57 @@ export async function extractNVCFromMessage(
 
 Analysiere diese Nachricht und extrahiere nur die NVC-Komponenten, die der Nutzer EXPLIZIT genannt hat.`;
 
-		// Use low-cost gemini-2.5-flash model
-		const result = await ai.models.generateContent({
-			model: 'gemini-2.5-flash-lite',
-			config: {
-				temperature: 0.2, // Lower temperature for more consistent extraction
-				maxOutputTokens: 1024,
-				responseMimeType: 'application/json',
-				responseSchema,
-				systemInstruction
-			},
-			contents: [{ role: 'user', parts: [{ text: `Analysiere diese Nachricht und extrahiere NVC-Komponenten:\n\n"${message}"` }] }]
+		const parsed = await chatCompleteJson<NVCMessageExtraction>({
+			model: MODEL_FAST,
+			temperature: 0.2, // Lower temperature for more consistent extraction
+			maxTokens: 1024,
+			context: 'nvc_extraction',
+			jsonSchema: { name: 'nvc_extraction', schema: responseSchema },
+			messages: [
+				{ role: 'system', content: systemInstruction },
+				{ role: 'user', content: `Analysiere diese Nachricht und extrahiere NVC-Komponenten:\n\n"${message}"` }
+			]
 		});
 
-		// Parse response
-		let extraction: NVCMessageExtraction;
-		try {
-			const responseText = result.text || '{}';
-			const cleanedText = responseText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-			const parsed = JSON.parse(cleanedText);
-
-			// Validate feelings against database
-			const validFeelings: string[] = [];
-			if (Array.isArray(parsed.feelings)) {
-				for (const feeling of parsed.feelings) {
-					const matchedFeeling = findFlexibleMatch(feeling, feelingsRecords);
-					if (matchedFeeling) {
-						validFeelings.push(matchedFeeling.nameDE);
-					} else {
-						console.warn(`⚠️ Invalid feeling extracted: "${feeling}" - not in database`);
-					}
+		// Validate feelings against database
+		const validFeelings: string[] = [];
+		if (Array.isArray(parsed.feelings)) {
+			for (const feeling of parsed.feelings) {
+				const matchedFeeling = findFlexibleMatch(feeling, feelingsRecords);
+				if (matchedFeeling) {
+					validFeelings.push(matchedFeeling.nameDE);
+				} else {
+					console.warn(`⚠️ Invalid feeling extracted: "${feeling}" - not in database`);
 				}
 			}
-
-			// Validate needs against database
-			const validNeeds: string[] = [];
-			if (Array.isArray(parsed.needs)) {
-				for (const need of parsed.needs) {
-					const matchedNeed = findFlexibleMatch(need, needsRecords);
-					if (matchedNeed) {
-						validNeeds.push(matchedNeed.nameDE);
-					} else {
-						console.warn(`⚠️ Invalid need extracted: "${need}" - not in database`);
-					}
-				}
-			}
-
-			extraction = {
-				observation: parsed.observation && parsed.observation.trim() ? parsed.observation.trim() : null,
-				feelings: validFeelings,
-				needs: validNeeds,
-				request: parsed.request && parsed.request.trim() ? parsed.request.trim() : null
-			};
-
-			console.log('✅ NVC extraction result:', {
-				hasObservation: !!extraction.observation,
-				feelingsCount: extraction.feelings.length,
-				needsCount: extraction.needs.length,
-				hasRequest: !!extraction.request
-			});
-
-		} catch (parseError) {
-			console.error('Failed to parse NVC extraction response:', parseError);
-			// Return empty extraction on error
-			return {
-				observation: null,
-				feelings: [],
-				needs: [],
-				request: null
-			};
 		}
+
+		// Validate needs against database
+		const validNeeds: string[] = [];
+		if (Array.isArray(parsed.needs)) {
+			for (const need of parsed.needs) {
+				const matchedNeed = findFlexibleMatch(need, needsRecords);
+				if (matchedNeed) {
+					validNeeds.push(matchedNeed.nameDE);
+				} else {
+					console.warn(`⚠️ Invalid need extracted: "${need}" - not in database`);
+				}
+			}
+		}
+
+		const extraction: NVCMessageExtraction = {
+			observation: parsed.observation && parsed.observation.trim() ? parsed.observation.trim() : null,
+			feelings: validFeelings,
+			needs: validNeeds,
+			request: parsed.request && parsed.request.trim() ? parsed.request.trim() : null
+		};
+
+		console.log('✅ NVC extraction result:', {
+			hasObservation: !!extraction.observation,
+			feelingsCount: extraction.feelings.length,
+			needsCount: extraction.needs.length,
+			hasRequest: !!extraction.request
+		});
 
 		return extraction;
 
@@ -285,8 +279,6 @@ export async function analyzeChat(
 	console.log('🔍 Starting chat analysis for chat:', chatId, 'user:', userId);
 
 	try {
-		const ai = getAiClient();
-
 		// 1. Fetch the chat history from database
 		const chatRecords = await db
 			.select()
@@ -329,55 +321,55 @@ export async function analyzeChat(
 			.map((entry) => `${entry.role === 'user' ? 'User' : 'Model'}: ${entry.parts[0]?.text || ''}`)
 			.join('\n\n');
 
-		// 5. Create structured response schema for Gemini
+		// 5. Create structured response schema
 		const responseSchema = {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				emotionalShift: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Brief description of emotional journey (max 100 words)'
 				},
 				iStatementMuscle: {
-					type: Type.NUMBER,
+					type: 'number',
 					description: 'Percentage of I-statements vs You-statements (0-100)'
 				},
 				clarityOfAsk: {
-					type: Type.STRING,
+					type: 'string',
 					enum: ['Unspezifisch', 'Vage', 'Spezifisch & Umsetzbar'],
 					description: 'Clarity of user requests'
 				},
 				empathyAttempt: {
-					type: Type.BOOLEAN,
+					type: 'boolean',
 					description: 'Whether user tried to understand other perspective'
 				},
 				feelingVocabulary: {
-					type: Type.NUMBER,
+					type: 'number',
 					description: 'Count of distinct feeling words used'
 				},
 				dailyWin: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Encouraging statement for the user (max 50 words)'
 				},
 				title: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Session title (max 10 words)'
 				},
 				observation: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'ONLY extract if user explicitly stated an observation. Leave EMPTY if not explicitly named. NVC-compliant factual observation (max 150 words)'
 				},
 				feelings: {
-					type: Type.ARRAY,
-					items: { type: Type.STRING },
+					type: 'array',
+					items: { type: 'string' },
 					description: 'ONLY extract feelings explicitly named by the user from the provided list. Return EMPTY array if no feelings were explicitly stated. Do NOT guess or infer.'
 				},
 				needs: {
-					type: Type.ARRAY,
-					items: { type: Type.STRING },
+					type: 'array',
+					items: { type: 'string' },
 					description: 'ONLY extract needs explicitly named by the user from the provided list. Return EMPTY array if no needs were explicitly stated. Do NOT guess or infer.'
 				},
 				request: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'ONLY extract if user explicitly formulated a request. Leave EMPTY if no explicit request was stated. Clearest actionable request (max 100 words)'
 				}
 			},
@@ -393,7 +385,8 @@ export async function analyzeChat(
 				'feelings',
 				'needs',
 				'request'
-			]
+			],
+			additionalProperties: false
 		};
 
 		// 6. Create system instruction
@@ -419,33 +412,21 @@ KRITISCH: Errate oder interpretiere NICHT. Extrahiere NUR das, was der Nutzer w�
 
 Analysiere in deutscher Sprache und gib die Werte als JSON zurück.`;
 
-		// 7. Send to Gemini with structured output
-		console.log('📤 Sending analysis request to Gemini...');
+		// 7. Send structured analysis request
+		console.log('📤 Sending analysis request...');
 
-		const result = await ai.models.generateContent({
-			model: 'gemini-2.5-flash',
-			config: {
-				temperature: 0.3,
-				maxOutputTokens: 8192,
-				responseMimeType: 'application/json',
-				responseSchema,
-				systemInstruction
-			},
-			contents: [{ role: 'user', parts: [{ text: `Bitte analysiere dieses Gespräch:\n\n${filteredHistory}` }] }],
-			posthogDistinctId: userId
-		} as Parameters<typeof ai.models.generateContent>[0]);
-
-		// 8. Parse response
-		let analysisData: AnalysisResponse;
-		try {
-			const responseText = result.text || '{}';
-			// Clean markdown formatting if present
-			const cleanedText = responseText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-			analysisData = JSON.parse(cleanedText);
-		} catch (parseError) {
-			console.error('Failed to parse analysis response:', parseError);
-			throw new Error('Failed to parse AI analysis response');
-		}
+		const analysisData = await chatCompleteJson<AnalysisResponse>({
+			model: MODEL_CHAT,
+			temperature: 0.3,
+			maxTokens: 8192,
+			userId,
+			context: 'chat_analysis',
+			jsonSchema: { name: 'chat_analysis', schema: responseSchema },
+			messages: [
+				{ role: 'system', content: systemInstruction },
+				{ role: 'user', content: `Bitte analysiere dieses Gespräch:\n\n${filteredHistory}` }
+			]
+		});
 
 		// Normalize feelings/needs to arrays (model may return null or omit)
 		if (!Array.isArray(analysisData.feelings)) {
@@ -518,18 +499,11 @@ Analysiere in deutscher Sprache und gib die Werte als JSON zurück.`;
 		console.log('💾 Analysis saved with ID:', analysisRecord[0].id);
 
 		// 11. Generate and store inspirational quote - SIMPLE VERSION
-		console.log('🎯 Starting quote generation for user:', userId);
-		console.log('📊 Analysis data:', {
-			feelings: analysisData.feelings,
-			needs: analysisData.needs,
-			title: analysisData.title
-		});
+		console.log('🎯 Selecting quote for user:', userId);
 
 		try {
-			const ai = getAiClient();
-
 			// Use AI to select the most appropriate quote from the backlog
-			const systemInstruction = `Du bist ein Experte für Gewaltfreie Kommunikation und hilfst dabei, das passendste inspirierende Zitat aus einer Liste auszuwählen.
+			const quoteSystemInstruction = `Du bist ein Experte für Gewaltfreie Kommunikation und hilfst dabei, das passendste inspirierende Zitat aus einer Liste auszuwählen.
 
 Deine Aufgabe:
 - Analysiere die gegebenen Gefühle, Bedürfnisse und Gesprächsthemen der Person
@@ -555,120 +529,49 @@ ${quotesList}
 
 Wähle die Nummer des Zitats, das am besten zu dieser Person und ihrer Situation passt.`;
 
-			console.log('📤 Sending quote selection request to Gemini');
-
-			const result = await ai.models.generateContent({
-				model: 'gemini-2.5-flash',
-				config: {
-					temperature: 0.7, // Higher temperature for more variety in selection
-					maxOutputTokens: 500, // Increased to ensure complete JSON response
-					systemInstruction,
-					responseMimeType: 'application/json',
-					responseSchema: {
-						type: 'object',
-						properties: {
-							quoteIndex: {
-								type: 'number',
-								description: 'The index (0-based) of the selected quote. Must be between 0 and ' + (QUOTE_BACKLOG.length - 1) + '. Choose a variety of quotes, not always the same one.'
-							}
-						},
-						required: ['quoteIndex']
-					}
-				},
-				contents: [{ role: 'user', parts: [{ text: quotePrompt }] }],
-				posthogDistinctId: userId
-			} as Parameters<typeof ai.models.generateContent>[0]);
-
-			console.log('📥 Full AI response object:', JSON.stringify(result, null, 2));
-			console.log('📥 Raw AI response text:', result.text);
-			console.log('📥 Response type:', typeof result.text);
-			console.log('📥 Response candidates:', result.candidates);
-
-			// Parse the JSON response to get quote index
-			let quoteIndex = -1;
+			let quoteIndex: number;
 			try {
-				// Try to get text from result.text first, then from candidates
-				let responseText = result.text?.trim();
-				if (!responseText && result.candidates && result.candidates.length > 0) {
-					const candidate = result.candidates[0];
-					if (candidate.content?.parts && candidate.content.parts.length > 0) {
-						responseText = candidate.content.parts[0].text?.trim();
-					}
-				}
-				
-				if (!responseText) {
-					throw new Error('Empty response');
-				}
-				
-				console.log('📥 Parsing response text:', responseText);
-				
-				// Try to parse as JSON directly first
-				let parsed;
-				if (typeof responseText === 'string') {
-					try {
-						parsed = JSON.parse(responseText);
-					} catch (parseError) {
-						// If direct parsing fails, try to extract JSON from the text
-						// Look for JSON object pattern { ... }
-						const jsonMatch = responseText.match(/\{[\s\S]*\}/);
-						if (jsonMatch) {
-							console.log('📥 Extracted JSON from text:', jsonMatch[0]);
-							parsed = JSON.parse(jsonMatch[0]);
-						} else {
-							// Try to find a number in the response
-							const numberMatch = responseText.match(/\d+/);
-							if (numberMatch) {
-								const num = parseInt(numberMatch[0], 10);
-								if (num >= 0 && num < QUOTE_BACKLOG.length) {
-									console.log('📥 Extracted number from text:', num);
-									parsed = { quoteIndex: num };
-								} else {
-									throw new Error('No valid JSON or number found in response');
-								}
-							} else {
-								throw new Error('No valid JSON or number found in response');
-							}
+				const quoteResult = await chatCompleteJson<{ quoteIndex: number }>({
+					model: MODEL_FAST,
+					temperature: 0.7, // Higher temperature for more variety in selection
+					maxTokens: 200,
+					userId,
+					context: 'quote_selection',
+					jsonSchema: {
+						name: 'quote_selection',
+						schema: {
+							type: 'object',
+							properties: { quoteIndex: { type: 'number' } },
+							required: ['quoteIndex'],
+							additionalProperties: false
 						}
-					}
-				} else {
-					parsed = responseText;
-				}
-				
-				console.log('📥 Parsed JSON:', parsed);
-				
-				quoteIndex = Math.floor(Number(parsed.quoteIndex));
-				console.log('📥 Extracted quote index:', quoteIndex);
-				
-				// Ensure index is within bounds
-				if (quoteIndex < 0 || quoteIndex >= QUOTE_BACKLOG.length || isNaN(quoteIndex)) {
-					console.warn(`⚠️ Invalid quote index ${quoteIndex}, using random quote`);
-					quoteIndex = Math.floor(Math.random() * QUOTE_BACKLOG.length);
-				}
-			} catch (e) {
-				console.error('❌ Failed to parse quote index, using random:', e);
-				console.error('❌ Raw response was:', result.text);
+					},
+					messages: [
+						{ role: 'system', content: quoteSystemInstruction },
+						{ role: 'user', content: quotePrompt }
+					]
+				});
+
+				quoteIndex = Math.floor(Number(quoteResult.quoteIndex));
+			} catch (quoteError) {
+				console.error('❌ Quote selection failed, using random quote:', quoteError);
 				quoteIndex = Math.floor(Math.random() * QUOTE_BACKLOG.length);
 			}
 
-			console.log(`✨ Final selected quote index: ${quoteIndex} out of ${QUOTE_BACKLOG.length - 1}`);
+			// Ensure index is within bounds
+			if (quoteIndex < 0 || quoteIndex >= QUOTE_BACKLOG.length || isNaN(quoteIndex)) {
+				console.warn(`⚠️ Invalid quote index ${quoteIndex}, using random quote`);
+				quoteIndex = Math.floor(Math.random() * QUOTE_BACKLOG.length);
+			}
+
 			const selectedQuoteData = QUOTE_BACKLOG[quoteIndex];
-			console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-			console.log('📌 SELECTED QUOTE DETAILS:');
-			console.log(`   Index: ${quoteIndex}`);
-			console.log(`   Quote: "${selectedQuoteData.quote}"`);
-			console.log(`   Author: ${selectedQuoteData.author}`);
-			console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
+			console.log(`✨ Selected quote #${quoteIndex} by ${selectedQuoteData.author}`);
 
 			// Store quote and author as JSON
 			const quoteJson = JSON.stringify({
 				quote: selectedQuoteData.quote,
 				author: selectedQuoteData.author
 			});
-
-			console.log('📤 JSON to be written to database:');
-			console.log('   ', quoteJson);
-			console.log('   Length:', quoteJson.length);
-			console.log('   User ID:', userId);
 
 			// Update user table DIRECTLY
 			const updateResult = await db
@@ -677,50 +580,13 @@ Wähle die Nummer des Zitats, das am besten zu dieser Person und ihrer Situation
 				.where(eq(userTable.id, userId))
 				.returning();
 
-			console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-			console.log('💾 DATABASE UPDATE RESULT:');
-			console.log('   Rows updated:', updateResult.length);
-			
-			if (updateResult.length > 0) {
-				const savedQuote = updateResult[0].inspirationalQuote;
-				console.log('   ✅ SUCCESS - Quote saved to database');
-				console.log('   Saved value:', savedQuote);
-				console.log('   Saved value length:', savedQuote?.length || 0);
-				
-				// Parse and verify what was saved
-				if (savedQuote) {
-					try {
-						const parsed = JSON.parse(savedQuote);
-						console.log('   ✅ Parsed saved quote:', parsed.quote);
-						console.log('   ✅ Parsed saved author:', parsed.author);
-					} catch (e) {
-						console.error('   ⚠️ Saved value is not valid JSON:', e);
-					}
-				} else {
-					console.error('   ⚠️ Saved value is null or undefined');
-				}
+			if (updateResult.length === 0) {
+				console.error(`❌ FAILED - Quote update returned no rows for user: ${userId}`);
 			} else {
-				console.error('   ❌ FAILED - UPDATE RETURNED NO ROWS');
-				console.error('   User ID used:', userId);
-				
-				// Verify user exists
-				const userCheck = await db
-					.select()
-					.from(userTable)
-					.where(eq(userTable.id, userId))
-					.limit(1);
-				console.error('   User exists check:', userCheck.length > 0 ? '✅ User found' : '❌ User NOT found');
-				if (userCheck.length > 0) {
-					console.error('   Current inspirationalQuote value:', userCheck[0].inspirationalQuote);
-				}
+				console.log(`💾 Quote saved for user ${userId}`);
 			}
-			console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
 		} catch (quoteError) {
-			console.error('❌❌❌ QUOTE GENERATION FAILED ❌❌❌');
-			console.error('Error type:', quoteError instanceof Error ? quoteError.constructor.name : typeof quoteError);
-			console.error('Error message:', quoteError instanceof Error ? quoteError.message : String(quoteError));
-			console.error('Error stack:', quoteError instanceof Error ? quoteError.stack : 'No stack trace');
-			console.error('Full error object:', quoteError);
+			console.error('❌ Quote generation failed:', quoteError);
 			throw quoteError; // Re-throw to see it in analyzeChat logs too
 		}
 
@@ -788,324 +654,9 @@ const QUOTE_BACKLOG = [
 	{"quote": "Verbundenheit wächst, wenn wir mitfühlend unsere Wünsche teilen und die des anderen hören.", "author": "GFK-Leitgedanke"}
 ];
 
-/**
- * Generate and store inspirational quote based on user's recent stats
- * Now selects from predefined quote backlog using AI
- */
-import { trackTokenUsage } from './token-usage.js';
-
-async function generateAndStoreInspirationalQuote(
-	userId: string,
-	currentAnalysis?: AnalysisResponse
-): Promise<void> {
-	console.log('✨ Selecting inspirational quote for user:', userId);
-
-	try {
-		const ai = getAiClient();
-		const modelName = 'gemini-2.5-flash';
-
-		// Use current analysis if provided, otherwise fetch from database
-		let allFeelings: string[] = [];
-		let allNeeds: string[] = [];
-		let allTitles: string[] = [];
-
-		// If we have the current analysis, start with that
-		if (currentAnalysis) {
-			console.log('📊 Using current analysis data for quote selection');
-			allFeelings = Array.isArray(currentAnalysis.feelings) ? [...currentAnalysis.feelings] : [];
-			allNeeds = Array.isArray(currentAnalysis.needs) ? [...currentAnalysis.needs] : [];
-			if (currentAnalysis.title) {
-				allTitles.push(currentAnalysis.title);
-			}
-		}
-
-		// Also fetch recent analyses from the last week to enrich the context
-		const sevenDaysAgo = new Date();
-		sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-		const sevenDaysAgoISO = sevenDaysAgo.toISOString();
-
-		const recentAnalyses = await db
-			.select()
-			.from(analysesTable)
-			.where(
-				and(
-					eq(analysesTable.userId, userId),
-					gte(analysesTable.created, sevenDaysAgoISO)
-				)
-			)
-			.orderBy(desc(analysesTable.created))
-			.limit(5); // Limit to last 5 analyses
-
-		console.log(`📚 Found ${recentAnalyses.length} recent analyses to include`);
-
-		// Aggregate data from recent analyses
-		recentAnalyses.forEach(analysis => {
-			// Parse feelings
-			try {
-				if (analysis.feelings) {
-					const feelings = JSON.parse(analysis.feelings);
-					if (Array.isArray(feelings)) {
-						allFeelings.push(...feelings);
-					}
-				}
-			} catch (e) {
-				// Skip invalid JSON
-			}
-
-			// Parse needs
-			try {
-				if (analysis.needs) {
-					const needs = JSON.parse(analysis.needs);
-					if (Array.isArray(needs)) {
-						allNeeds.push(...needs);
-					}
-				}
-			} catch (e) {
-				// Skip invalid JSON
-			}
-
-			// Collect titles
-			if (analysis.title) {
-				allTitles.push(analysis.title);
-			}
-		});
-
-		// Count frequency of feelings and needs
-		const feelingCounts = allFeelings.reduce((acc, feeling) => {
-			acc[feeling] = (acc[feeling] || 0) + 1;
-			return acc;
-		}, {} as Record<string, number>);
-
-		const needCounts = allNeeds.reduce((acc, need) => {
-			acc[need] = (acc[need] || 0) + 1;
-			return acc;
-		}, {} as Record<string, number>);
-
-		// Get top 3 most prevalent feelings and needs
-		const topFeelings = Object.entries(feelingCounts)
-			.sort(([, a], [, b]) => b - a)
-			.slice(0, 3)
-			.map(([feeling]) => feeling);
-
-		const topNeeds = Object.entries(needCounts)
-			.sort(([, a], [, b]) => b - a)
-			.slice(0, 3)
-			.map(([need]) => need);
-
-		console.log('📊 Data for quote selection:');
-		console.log('   Top feelings:', topFeelings);
-		console.log('   Top needs:', topNeeds);
-		console.log('   Recent themes:', allTitles.slice(0, 3));
-
-		// If no data, randomly select a quote
-		if (allFeelings.length === 0 && allNeeds.length === 0 && allTitles.length === 0) {
-			console.log('📭 No analysis data available, selecting random quote');
-			const randomQuote = QUOTE_BACKLOG[Math.floor(Math.random() * QUOTE_BACKLOG.length)];
-			const quoteJson = JSON.stringify({
-				quote: randomQuote.quote,
-				author: randomQuote.author
-			});
-			await db
-				.update(userTable)
-				.set({ inspirationalQuote: quoteJson })
-				.where(eq(userTable.id, userId));
-			return;
-		}
-
-		// Use AI to select the most appropriate quote from the backlog
-		const systemInstruction = `Du bist ein Experte für Gewaltfreie Kommunikation und hilfst dabei, das passendste inspirierende Zitat aus einer Liste auszuwählen.
-
-Deine Aufgabe:
-- Analysiere die gegebenen Gefühle, Bedürfnisse und Gesprächsthemen der Person
-- Wähle das Zitat aus der Liste, das am besten zu ihrer aktuellen Situation passt
-- Das Zitat soll besonders relevant für ihre aktuellen Bedürfnisse und Gefühle sein
-- WICHTIG: Wähle unterschiedliche Zitate - vermeide es, immer das erste oder dasselbe Zitat zu wählen
-- Wähle aus dem VOLLSTÄNDIGEN Bereich von 0 bis ${QUOTE_BACKLOG.length - 1}
-- Gib die Nummer des Zitats zurück (0-indexiert)
-
-Antworte mit einem JSON-Objekt im Format: {"quoteIndex": <zahl>} wobei <zahl> zwischen 0 und ${QUOTE_BACKLOG.length - 1} liegt.`;
-
-		const needsContext = topNeeds.length > 0 
-			? `Die Person hat in den letzten Gesprächen besonders diese Bedürfnisse geäußert: ${topNeeds.join(', ')}.` 
-			: 'Die Person hat keine Bedürfnisse explizit genannt.';
-		
-		const feelingsContext = topFeelings.length > 0
-			? `Die Person hat folgende Gefühle häufig geäußert: ${topFeelings.join(', ')}.`
-			: 'Keine Gefühle explizit genannt.';
-
-		const themesContext = allTitles.length > 0
-			? `Die Gespräche der letzten Woche drehten sich um diese Themen: ${allTitles.slice(0, 5).join(', ')}.`
-			: 'Keine spezifischen Gesprächsthemen vorhanden.';
-
-		// Format quote list for the prompt
-		const quotesList = QUOTE_BACKLOG.map((q, idx) => `${idx}. "${q.quote}" (${q.author})`).join('\n');
-
-		const contextPrompt = `${needsContext}
-
-${feelingsContext}
-
-${themesContext}
-
-Verfügbare Zitate:
-${quotesList}
-
-Wähle die Nummer des Zitats, das am besten zu dieser Person und ihrer Situation passt.`;
-
-		const result = await ai.models.generateContent({
-			model: modelName,
-			config: {
-				temperature: 0.7, // Higher temperature for more variety in selection
-				maxOutputTokens: 50, // Increased to ensure complete JSON response
-				systemInstruction,
-				responseMimeType: 'application/json',
-				responseSchema: {
-					type: 'object',
-					properties: {
-						quoteIndex: {
-							type: 'number',
-							description: 'The index (0-based) of the selected quote. Must be between 0 and ' + (QUOTE_BACKLOG.length - 1) + '. Choose a variety of quotes, not always the same one.'
-						}
-					},
-					required: ['quoteIndex']
-				}
-			},
-			contents: [{ role: 'user', parts: [{ text: contextPrompt }] }],
-			posthogDistinctId: userId,
-			posthogProperties: {
-				context: 'inspirational_quote'
-			}
-		} as Parameters<typeof ai.models.generateContent>[0]);
-		
-		// Track token usage
-		if ((result as any).response?.usageMetadata) {
-			const usage = (result as any).response.usageMetadata;
-			await trackTokenUsage({
-				userId,
-				context: 'inspirational_quote_selection',
-				model: modelName,
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: usage.candidatesTokenCount || 0,
-			});
-		}
-
-		console.log('📥 Raw AI response:', result.text);
-		console.log('📥 Response type:', typeof result.text);
-
-		// Parse the JSON response to get quote index
-		let quoteIndex = -1;
-		try {
-			const responseText = result.text?.trim();
-			if (!responseText) {
-				throw new Error('Empty response');
-			}
-			
-			console.log('📥 Parsing response text:', responseText);
-			const parsed = typeof responseText === 'string' ? JSON.parse(responseText) : responseText;
-			console.log('📥 Parsed JSON:', parsed);
-			
-			quoteIndex = Math.floor(Number(parsed.quoteIndex));
-			console.log('📥 Extracted quote index:', quoteIndex);
-			
-			// Ensure index is within bounds
-			if (quoteIndex < 0 || quoteIndex >= QUOTE_BACKLOG.length || isNaN(quoteIndex)) {
-				console.warn(`⚠️ Invalid quote index ${quoteIndex}, using random quote`);
-				quoteIndex = Math.floor(Math.random() * QUOTE_BACKLOG.length);
-			}
-		} catch (e) {
-			console.error('❌ Failed to parse quote index, using random:', e);
-			console.error('❌ Raw response was:', result.text);
-			quoteIndex = Math.floor(Math.random() * QUOTE_BACKLOG.length);
-		}
-
-		console.log(`📝 Final selected quote index: ${quoteIndex} out of ${QUOTE_BACKLOG.length - 1}`);
-		const selectedQuoteData = QUOTE_BACKLOG[quoteIndex];
-		console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-		console.log('📌 SELECTED QUOTE DETAILS:');
-		console.log(`   Index: ${quoteIndex}`);
-		console.log(`   Quote: "${selectedQuoteData.quote}"`);
-		console.log(`   Author: ${selectedQuoteData.author}`);
-		console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-
-		if (!selectedQuoteData.quote || selectedQuoteData.quote.length === 0) {
-			console.warn('⚠️ Selected quote is empty, skipping storage');
-			return;
-		}
-
-		// Store quote and author as JSON
-		const quoteJson = JSON.stringify({
-			quote: selectedQuoteData.quote,
-			author: selectedQuoteData.author
-		});
-
-		console.log('📤 JSON to be written to database:');
-		console.log('   ', quoteJson);
-		console.log('   Length:', quoteJson.length);
-		console.log('   User ID:', userId);
-
-		// Store quote in user table
-		try {
-			const updateResult = await db
-				.update(userTable)
-				.set({
-					inspirationalQuote: quoteJson
-				})
-				.where(eq(userTable.id, userId))
-				.returning();
-
-			console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-			console.log('💾 DATABASE UPDATE RESULT:');
-			console.log('   Rows updated:', updateResult.length);
-
-			if (updateResult.length === 0) {
-				console.error('   ❌ FAILED - User update returned no rows');
-				console.error('   User ID used:', userId);
-				
-				// Try to verify user exists
-				const userCheck = await db
-					.select()
-					.from(userTable)
-					.where(eq(userTable.id, userId))
-					.limit(1);
-				console.error('   User exists check:', userCheck.length > 0 ? '✅ User found' : '❌ User NOT found');
-				if (userCheck.length > 0) {
-					console.error('   Current inspirationalQuote value:', userCheck[0].inspirationalQuote);
-				}
-			} else {
-				const savedQuote = updateResult[0].inspirationalQuote;
-				console.log('   ✅ SUCCESS - Quote saved to database');
-				console.log('   Saved value:', savedQuote);
-				console.log('   Saved value length:', savedQuote?.length || 0);
-				
-				// Parse and verify what was saved
-				if (savedQuote) {
-					try {
-						const parsed = JSON.parse(savedQuote);
-						console.log('   ✅ Parsed saved quote:', parsed.quote);
-						console.log('   ✅ Parsed saved author:', parsed.author);
-					} catch (e) {
-						console.error('   ⚠️ Saved value is not valid JSON:', e);
-					}
-				} else {
-					console.error('   ⚠️ Saved value is null or undefined');
-				}
-			}
-			console.log('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-		} catch (updateError) {
-			console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-			console.error('❌ ERROR UPDATING USER TABLE WITH QUOTE:');
-			console.error('   Error type:', updateError instanceof Error ? updateError.constructor.name : typeof updateError);
-			console.error('   Error message:', updateError instanceof Error ? updateError.message : String(updateError));
-			console.error('   Error stack:', updateError instanceof Error ? updateError.stack : 'No stack trace');
-			console.error('   User ID:', userId);
-			console.error('   Quote JSON:', quoteJson);
-			console.error('━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━');
-			throw updateError;
-		}
-	} catch (error) {
-		console.error('❌ Error generating inspirational quote:', error);
-		throw error;
-	}
-}
+// Allowed values for extracted person relationship types and graph link kinds
+const VALID_RELATIONSHIP_TYPES = ['partner', 'family', 'friend', 'work', 'authority', 'other'];
+const VALID_LINK_KINDS: LinkKind[] = ['tension', 'alliance', 'kinship', 'other'];
 
 /**
  * Extract memories from unprocessed chats using AI
@@ -1119,8 +670,6 @@ export async function extractMemories(
 	console.log(`🧠 Extracting memories for user: ${userId}${specificChatId ? ` from chat: ${specificChatId}` : ''}`);
 
 	try {
-		const ai = getAiClient();
-
 		// 1. Fetch chats for user
 		let chatsToProcess;
 
@@ -1146,7 +695,51 @@ export async function extractMemories(
 			return true;
 		}
 
-		// 2. Decrypt and concatenate all chat histories (matching empathy-link approach)
+		// 2. Load the user's existing people (for entity resolution) and the needs list (for validation)
+		const existingPeople = await db
+			.select({
+				id: peopleTable.id,
+				canonicalName: peopleTable.canonicalName,
+				aliases: peopleTable.aliases,
+				relationshipType: peopleTable.relationshipType
+			})
+			.from(peopleTable)
+			.where(eq(peopleTable.userId, userId));
+		const needsRecords = await db.select().from(needsTable);
+		const needsList = needsRecords
+			.map((n) => n.nameDE)
+			.filter(Boolean)
+			.join(', ');
+		const knownPeopleJson = JSON.stringify(
+			existingPeople.map((p) => ({
+				id: p.id,
+				name: p.canonicalName,
+				aliases: p.aliases ?? [],
+				role: p.relationshipType
+			}))
+		);
+		console.log(`👥 Known people for user: ${existingPeople.length}`);
+
+		// Case-insensitive person lookup across canonical name and aliases
+		const findKnownPerson = (name: string) => {
+			const needle = (name || '').toLowerCase().trim();
+			if (!needle) return undefined;
+			return existingPeople.find((p) =>
+				[p.canonicalName, ...(p.aliases || [])]
+					.filter(Boolean)
+					.some((variant) => variant.toLowerCase().trim() === needle)
+			);
+		};
+
+		// Resolve a relationship endpoint (known person id OR person name) to a person id
+		const resolvePersonRef = (ref: string): string | null => {
+			const value = String(ref ?? '').trim();
+			if (!value) return null;
+			if (existingPeople.some((p) => p.id === value)) return value;
+			return findKnownPerson(value)?.id ?? null;
+		};
+
+		// 3. Decrypt and concatenate all chat histories (matching empathy-link approach)
 		const chatIds: string[] = [];
 
 		const concatenatedHistory = chatsToProcess
@@ -1168,40 +761,103 @@ export async function extractMemories(
 			return true;
 		}
 
-		// 3. Create response schema for memory extraction
+		// 4. Create response schema for memory extraction
+		// (schema root must be an object, so the memory array lives under "memories")
 		const memorySchema = {
-			type: Type.ARRAY,
-			items: {
-				type: Type.OBJECT,
-				properties: {
-					aspectType: {
-						type: Type.STRING,
-						enum: ['identity', 'emotion', 'relationship', 'value'],
-						description: 'Type of memory aspect'
-					},
-					key: {
-						type: Type.STRING,
-						description: 'Memory heading/title'
-					},
-					value: {
-						type: Type.STRING,
-						description: 'Memory content'
-					},
-					confidence: {
-						type: Type.STRING,
-						enum: ['speculative', 'likely', 'certain'],
-						description: 'Confidence level'
-					},
-					personName: {
-						type: Type.STRING,
-						description: 'Name of the other person this memory refers to (empty string if not applicable)'
+			type: 'object',
+			properties: {
+				memories: {
+					type: 'array',
+					items: {
+						type: 'object',
+						properties: {
+							aspectType: {
+								type: 'string',
+								enum: ['identity', 'emotion', 'relationship', 'value'],
+								description: 'Type of memory aspect'
+							},
+							key: {
+								type: 'string',
+								description: 'Memory heading/title'
+							},
+							value: {
+								type: 'string',
+								description: 'Memory content'
+							},
+							confidence: {
+								type: 'string',
+								enum: ['speculative', 'likely', 'certain'],
+								description: 'Confidence level'
+							},
+							personName: {
+								type: 'string',
+								description: 'Name of the other person this memory refers to (empty string if not applicable)'
+							},
+							personId: {
+								type: 'string',
+								description: 'Id of a KNOWN person from the provided people list (matched by name or alias) if this memory is about them; empty string otherwise'
+							},
+							newPerson: {
+								type: ['object', 'null'],
+								properties: {
+									name: {
+										type: 'string',
+										description: 'Name of a person NOT in the known people list'
+									},
+									relationshipType: {
+										type: 'string',
+										enum: ['partner', 'family', 'friend', 'work', 'authority', 'other'],
+										description: 'Relationship of this person to the user'
+									}
+								},
+								required: ['name', 'relationshipType'],
+								additionalProperties: false,
+								description: 'Set ONLY when the memory is about a person NOT in the known people list; null otherwise'
+							},
+							needs: {
+								type: 'array',
+								items: { type: 'string' },
+								description: 'Needs the USER explicitly expresses in this memory, chosen ONLY from the provided needs list; empty array if none'
+							}
+						},
+						required: ['aspectType', 'key', 'value', 'confidence', 'personName', 'personId', 'newPerson', 'needs'],
+						additionalProperties: false
 					}
 				},
-				required: ['aspectType', 'key', 'value', 'confidence', 'personName']
-			}
+				relationships: {
+					type: 'array',
+					items: {
+						type: 'object',
+						properties: {
+							personA: {
+								type: 'string',
+								description: 'Known person id OR newPerson name of the first person'
+							},
+							personB: {
+								type: 'string',
+								description: 'Known person id OR newPerson name of the second person'
+							},
+							kind: {
+								type: 'string',
+								enum: ['tension', 'alliance', 'kinship', 'other'],
+								description: 'Kind of dynamic between the two people'
+							},
+							note: {
+								type: 'string',
+								description: 'Short note describing the dynamic (German)'
+							}
+						},
+						required: ['personA', 'personB', 'kind', 'note'],
+						additionalProperties: false
+					},
+					description: 'Person-to-person dynamics the conversation makes explicit; empty array if none'
+				}
+			},
+			required: ['memories', 'relationships'],
+			additionalProperties: false
 		};
 
-		// 4. Create system instruction for memory extraction (localized)
+		// 5. Create system instruction for memory extraction (localized)
 		const isGerman = (locale || '').toLowerCase().startsWith('de');
 		const systemInstruction = isGerman
 			? `Du bist Expert:in für Erinnerungsextraktion und analysierst Gespräche, um zentrale Aspekte über die Nutzerin/den Nutzer zu identifizieren.
@@ -1228,10 +884,30 @@ export async function extractMemories(
 	- value: Der eigentliche Erinnerungsinhalt
 	- confidence: speculative, likely oder certain
 	- personName: Name der anderen Person, falls vorhanden, sonst leere Zeichenfolge
+	- personId / newPerson: Personen-Auflösung, siehe unten
+	- needs: explizit geäußerte Bedürfnisse des Nutzers, siehe unten
+
+	BEKANNTE PERSONEN (bereits gespeicherte Personen des Nutzers, als JSON mit id, name, aliases, role):
+	${knownPeopleJson}
+
+	PERSONEN-AUFLÖSUNG (für JEDE Erinnerung):
+	- Bestimme, um welche andere Person es in der Erinnerung geht.
+	- Passt die Person zu einem Eintrag in BEKANNTE PERSONEN (Übereinstimmung über den Namen ODER einen Alias, Groß-/Kleinschreibung egal), setze "personId" auf die id dieses Eintrags und "newPerson" auf null.
+	- Ist die Person NICHT bekannt, setze "personId" auf "" und gib "newPerson" an: {"name": "<Name der Person>", "relationshipType": "<partner|family|friend|work|authority|other>"}.
+	- Geht die Erinnerung um keine andere Person (nur um mich selbst), setze "personId" auf "" und "newPerson" auf null.
+
+	BEDÜRFNISSE pro Erinnerung ("needs"):
+	- Bedürfnisse, die der NUTZER in dieser Erinnerung EXPLIZIT äußert – wähle AUSSCHLIESSLICH aus dieser Liste: ${needsList}
+	- Nichts raten oder interpretieren. Wenn kein Bedürfnis explizit genannt wurde, gib ein leeres Array zurück.
+
+	BEZIEHUNGEN zwischen Personen (top-level Feld "relationships"):
+	- NUR wenn das Gespräch eine Dynamik zwischen ZWEI Personen EXPLIZIT macht (z. B. „meine Mutter kritisiert meine Partnerin“ → Spannung zwischen den beiden).
+	- Format: {"personA": "<bekannte personId ODER newPerson-Name>", "personB": "<...>", "kind": "<tension|alliance|kinship|other>", "note": "<kurze Anmerkung auf Deutsch>"}
+	- Wenn keine solche Dynamik explizit angesprochen wird, gib ein leeres Array zurück.
 
 	WICHTIG: Wenn die Nutzerin/der Nutzer ausdrücklich bittet, etwas zu merken (z. B. „Merke dir …“, „Bitte erinnere dich …“, „Vergiss nicht …“), MUSST du das als Erinnerung mit dem Vertrauenslevel „certain“ extrahieren. Solche expliziten Bitten sind immer zu erfassen.
 
-	Extrahiere nur sinnvolle, handlungsrelevante Erinnerungen. Gib ausschließlich ein JSON-Array zurück.`
+	Extrahiere nur sinnvolle, handlungsrelevante Erinnerungen.`
 			: `You are a memory extraction expert analyzing conversations to identify key aspects about the user.
 
 	Extract memories in these categories:
@@ -1256,87 +932,136 @@ For each memory:
 	- value: The memory content itself
 	- confidence: speculative, likely, or certain
 	- personName: Name of the other person if applicable, otherwise empty string
+	- personId / newPerson: Person resolution, see below
+	- needs: Needs the user explicitly expresses, see below
+
+KNOWN PEOPLE (people already stored for this user, as JSON with id, name, aliases, role):
+	${knownPeopleJson}
+
+	PERSON RESOLUTION (for EVERY memory):
+	- Determine which other person the memory is about.
+	- If the person matches an entry in KNOWN PEOPLE (match by name OR any alias, case-insensitive), set "personId" to that entry's id and "newPerson" to null.
+	- If the person is NOT known, set "personId" to "" and provide "newPerson": {"name": "<person's name>", "relationshipType": "<partner|family|friend|work|authority|other>"}.
+	- If the memory is not about any other person (only about myself), set "personId" to "" and "newPerson" to null.
+
+	NEEDS per memory ("needs"):
+	- Needs the USER explicitly expresses in this memory – choose ONLY from this list: ${needsList}
+	- Do not guess or infer. If no need was explicitly stated, return an empty array.
+
+	RELATIONSHIPS between people (top-level field "relationships"):
+	- ONLY when the conversation explicitly makes a dynamic between TWO people clear (e.g., "my mother criticizes my partner" → tension between them).
+	- Format: {"personA": "<known personId OR newPerson name>", "personB": "<...>", "kind": "<tension|alliance|kinship|other>", "note": "<short note, German>"}
+	- If no such dynamic is explicitly expressed, return an empty array.
 
 	IMPORTANT: If the user explicitly asks you to remember something (e.g., "remember that...", "please remember...", "don't forget that...", "merke dir...", "vergiss nicht..."), you MUST extract that as a memory with confidence level "certain". These explicit requests should always be captured.
 
-	Extract only meaningful, actionable memories. Return as JSON array.`;
+	Extract only meaningful, actionable memories.`;
 
-		// 5. Send to Gemini for memory extraction
-		console.log('📤 Sending memory extraction request to Gemini...');
+		// 6. Send memory extraction request
+		console.log('📤 Sending memory extraction request...');
 
 		const message = `
 The chat history is:
 ${concatenatedHistory}
 `;
 
-		console.log('📋 FULL CHAT HISTORY BEING ANALYZED:');
-		console.log(concatenatedHistory);
+		console.log(`📋 Chat history being analyzed (${concatenatedHistory.length} chars)`);
 
-		const result = await ai.models.generateContent({
-			model: 'gemini-2.5-flash-lite',
-			config: {
-				temperature: 0.3,
-				maxOutputTokens: 8192,
-				responseMimeType: 'application/json',
-				responseSchema: memorySchema,
-				systemInstruction
-			},
-			contents: [{ role: 'user', parts: [{ text: message }] }],
-			posthogDistinctId: userId
-		} as Parameters<typeof ai.models.generateContent>[0]);
+		const parsed = await chatCompleteJson<{ memories: MemoryExtraction[]; relationships?: RelationshipExtraction[] }>({
+			model: MODEL_FAST,
+			temperature: 0.3,
+			maxTokens: 8192,
+			userId,
+			context: 'memory_extraction',
+			jsonSchema: { name: 'memory_extraction', schema: memorySchema },
+			messages: [
+				{ role: 'system', content: systemInstruction },
+				{ role: 'user', content: message }
+			]
+		});
 
-		// 6. Parse response
-		let extractedMemories: MemoryExtraction[];
-		try {
-			const responseText = result.text || '[]';
-			const cleanedText = responseText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-			extractedMemories = JSON.parse(cleanedText);
-		} catch (parseError) {
-			console.error('Failed to parse memory extraction response:', parseError);
-			throw new Error('Failed to parse AI memory extraction response');
-		}
+		// 7. Unwrap the memories and relationships arrays from the object schema
+		const extractedMemories: MemoryExtraction[] = Array.isArray(parsed?.memories) ? parsed.memories : [];
+		// Tolerate a missing relationships array (root "required" makes it present for strict providers)
+		const extractedRelationships: RelationshipExtraction[] = Array.isArray(parsed?.relationships) ? parsed.relationships : [];
 
 		console.log(`📝 Extracted ${extractedMemories.length} memories from chat`);
 		if (extractedMemories.length === 0) {
 			console.warn('⚠️ No memories extracted from chat - AI returned empty array');
-			console.log('📋 Chat history that was analyzed:', concatenatedHistory.substring(0, 500) + '...');
 		} else {
-			console.log('📝 Sample extracted memory:', JSON.stringify(extractedMemories[0] || {}, null, 2));
+			console.log('📝 Sample extracted memory:', JSON.stringify(extractedMemories[0] || {}));
 		}
 
-		// 7. Generate embeddings and save memories to PostgreSQL
+		// 8. Generate embeddings and save memories to PostgreSQL
 		let savedCount = 0;
 		let failedCount = 0;
+		let peopleCreated = 0;
+		let graphWriteFailures = 0;
 		for (const memory of extractedMemories) {
 			try {
-				// Generate embedding using Gemini's correct API
-				const embeddingText = `${memory.key}: ${memory.value}`;
-				const response = await ai.models.embedContent({
-					model: 'gemini-embedding-001',
-					contents: embeddingText,
-					config: {
-						outputDimensionality: 768
-					}
-				});
+				// Generate embedding for the memory text
+				const embeddingValues = await generateEmbedding(`${memory.key}: ${memory.value}`);
 
-				// Check both singular and plural forms (SDK might use either)
-				let embeddingValues: number[] | undefined;
-				if (response.embeddings && Array.isArray(response.embeddings) && response.embeddings.length > 0) {
-					embeddingValues = response.embeddings[0].values;
-				} else if ((response as any).embedding?.values) {
-					embeddingValues = (response as any).embedding.values;
-				}
-
-				if (!embeddingValues || !Array.isArray(embeddingValues)) {
-					console.error('Failed to get embedding values for memory:', memory.key);
-					console.error('Response structure:', JSON.stringify(response, null, 2));
-					continue;
-				}
-				
 				const priority = memory.confidence === 'certain' ? 3 : memory.confidence === 'likely' ? 2 : 1;
 				const chatIdToUse = specificChatId || chatIds[0] || null;
 				// Convert empty string to null for cleaner database storage
 				const personName = memory.personName && memory.personName.trim() !== '' ? memory.personName.trim() : null;
+
+				// Resolve the person this memory is about (best-effort; never blocks memory saving)
+				let resolvedPersonId: string | null = null;
+				let resolvedPersonName: string | null = null;
+				let resolvedPersonRole: string | null = null;
+				try {
+					const knownById = memory.personId && memory.personId.trim() !== ''
+						? existingPeople.find((p) => p.id === memory.personId!.trim())
+						: undefined;
+					if (knownById) {
+						resolvedPersonId = knownById.id;
+						resolvedPersonName = knownById.canonicalName;
+						resolvedPersonRole = knownById.relationshipType;
+					} else if (memory.newPerson && memory.newPerson.name && memory.newPerson.name.trim() !== '') {
+						const newName = memory.newPerson.name.trim();
+						const knownByName = findKnownPerson(newName);
+						if (knownByName) {
+							resolvedPersonId = knownByName.id;
+							resolvedPersonName = knownByName.canonicalName;
+							resolvedPersonRole = knownByName.relationshipType;
+						} else {
+							// Create the person (deduped via the case-insensitive name/alias match above)
+							const relationshipType = VALID_RELATIONSHIP_TYPES.includes(memory.newPerson.relationshipType)
+								? memory.newPerson.relationshipType
+								: 'other';
+							const personEmbedding = await generateEmbedding(`${newName}: ${relationshipType}`);
+							const aliases =
+								memory.personName && memory.personName.trim() !== '' &&
+								memory.personName.trim().toLowerCase() !== newName.toLowerCase()
+									? [memory.personName.trim()]
+									: null;
+							const insertedPeople = await db
+								.insert(peopleTable)
+								.values({
+									userId,
+									canonicalName: newName,
+									aliases,
+									relationshipType,
+									embedding: personEmbedding
+								})
+								.returning({ id: peopleTable.id });
+							const newPersonId = insertedPeople[0]?.id;
+							if (newPersonId) {
+								// Register immediately so later memories/relationships can match it
+								existingPeople.push({ id: newPersonId, canonicalName: newName, aliases, relationshipType });
+								resolvedPersonId = newPersonId;
+								resolvedPersonName = newName;
+								resolvedPersonRole = relationshipType;
+								peopleCreated++;
+								console.log(`👤 Created new person: "${newName}" (${relationshipType})`);
+							}
+						}
+					}
+				} catch (personError) {
+					console.warn('⚠️ Person resolution failed (non-fatal), saving memory without person link:', personError);
+				}
 
 				// Map aspectType from AI extraction to MemoryType for database
 				// aspectType: 'identity' | 'emotion' | 'relationship' | 'value'
@@ -1350,7 +1075,7 @@ ${concatenatedHistory}
 				console.log(`Saving memory with personName: "${personName}" (aspectType: ${memory.aspectType} -> memoryType: ${memoryType}), embedding dimensions: ${embeddingValues.length}, expires_at: ${expiresAt}`);
 
 				// Use raw SQL to insert with proper vector conversion (like empathy-link does)
-				await db.execute(sql`
+				const insertResult = await db.execute(sql`
 					INSERT INTO memories (
 						user_id, confidence, type, priority, key, value, person_name, embedding,
 						chat_id, relevance_score, access_count, expires_at
@@ -1359,7 +1084,62 @@ ${concatenatedHistory}
 						${memory.value}, ${personName}, ${JSON.stringify(embeddingValues)}::vector, ${chatIdToUse},
 						1.0, 0, ${expiresAt}
 					)
+					RETURNING id
 				`);
+				const insertRows: any[] = Array.isArray(insertResult)
+					? (insertResult as any[])
+					: (((insertResult as any).rows || []) as any[]);
+				const memoryId: string | null = insertRows.length > 0 ? String(insertRows[0].id) : null;
+
+				// Best-effort graph writes, each isolated so a failure never breaks memory saving
+				// a) (Memory)-[:EXPRESSES]->(Need) for validated needs
+				const validatedNeedIds = new Set<string>();
+				for (const extractedNeed of Array.isArray(memory.needs) ? memory.needs : []) {
+					if (typeof extractedNeed !== 'string' || !extractedNeed.trim()) continue;
+					const matchedNeed = findFlexibleMatch(extractedNeed, needsRecords);
+					if (!matchedNeed) {
+						console.warn(`⚠️ Invalid need in memory extraction: "${extractedNeed}" - not in database`);
+						continue;
+					}
+					if (validatedNeedIds.has(matchedNeed.id)) continue;
+					validatedNeedIds.add(matchedNeed.id);
+					try {
+						await upsertNeedVertex(matchedNeed.id, matchedNeed.nameDE);
+					} catch (graphError) {
+						graphWriteFailures++;
+						console.warn('⚠️ Graph op upsertNeedVertex failed (non-fatal):', graphError);
+					}
+					if (memoryId) {
+						try {
+							await linkMemoryToNeed(memoryId, matchedNeed.id);
+						} catch (graphError) {
+							graphWriteFailures++;
+							console.warn('⚠️ Graph op linkMemoryToNeed failed (non-fatal):', graphError);
+						}
+					}
+				}
+
+				// b) (Memory)-[:ABOUT]->(Person)
+				if (resolvedPersonId) {
+					try {
+						await upsertPersonVertex({
+							id: resolvedPersonId,
+							name: resolvedPersonName || '',
+							role: resolvedPersonRole || 'other'
+						});
+					} catch (graphError) {
+						graphWriteFailures++;
+						console.warn('⚠️ Graph op upsertPersonVertex failed (non-fatal):', graphError);
+					}
+					if (memoryId) {
+						try {
+							await linkMemoryToPerson(memoryId, resolvedPersonId);
+						} catch (graphError) {
+							graphWriteFailures++;
+							console.warn('⚠️ Graph op linkMemoryToPerson failed (non-fatal):', graphError);
+						}
+					}
+				}
 
 				console.log(`✅ Created memory: [${memory.aspectType}] ${memory.value}${personName ? ` (person: ${personName})` : ''}`);
 				savedCount++;
@@ -1376,7 +1156,34 @@ ${concatenatedHistory}
 
 		console.log(`💾 Memory save summary: ${savedCount} saved, ${failedCount} failed out of ${extractedMemories.length} total`);
 
-		// 8. Mark all processed chats as memoryProcessed
+		// 9. Write person-person relationship LINKs (best-effort, one try/catch for all of them)
+		let linksCreated = 0;
+		if (extractedRelationships.length > 0) {
+			try {
+				for (const relationship of extractedRelationships) {
+					if (!relationship) continue;
+					const personAId = resolvePersonRef(relationship.personA);
+					const personBId = resolvePersonRef(relationship.personB);
+					if (!personAId || !personBId || personAId === personBId) {
+						console.warn(`⚠️ Skipping relationship (unresolved endpoints or self-link): ${JSON.stringify(relationship)}`);
+						continue;
+					}
+					const kind: LinkKind = VALID_LINK_KINDS.includes(relationship.kind as LinkKind)
+						? (relationship.kind as LinkKind)
+						: 'other';
+					await upsertLink(personAId, personBId, kind, relationship.note ?? null);
+					linksCreated++;
+				}
+			} catch (graphError) {
+				graphWriteFailures++;
+				console.warn('⚠️ Graph op upsertLink failed (non-fatal):', graphError);
+			}
+		}
+
+		// 10. Extraction summary
+		console.log(`📊 Extraction summary: ${peopleCreated} people created, ${linksCreated} links created, ${graphWriteFailures} graph write failures`);
+
+		// 11. Mark all processed chats as memoryProcessed
 		for (const chatId of chatIds) {
 			try {
 				await db
@@ -1423,7 +1230,6 @@ export async function retrieveNVCKnowledge(
 	console.log('📚 Retrieving NVC knowledge for message:', message.substring(0, 100) + '...');
 
 	try {
-		const ai = getAiClient();
 		const isGerman = (locale || '').toLowerCase().startsWith('de');
 		const language = isGerman ? 'de' : 'en';
 
@@ -1455,41 +1261,38 @@ Respond with a JSON object in the format:
 }`;
 
 		const conceptExtractionSchema = {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				searchQuery: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'A precise search query optimized for semantic search in the NVC knowledge base'
 				},
 				extractedConcepts: {
-					type: Type.ARRAY,
-					items: { type: Type.STRING },
+					type: 'array',
+					items: { type: 'string' },
 					description: 'List of key NVC concepts extracted from the message'
 				}
 			},
-			required: ['searchQuery', 'extractedConcepts']
+			required: ['searchQuery', 'extractedConcepts'],
+			additionalProperties: false
 		};
 
-		const conceptResult = await ai.models.generateContent({
-			model: 'gemini-2.5-flash-lite',
-			config: {
-				temperature: 0.3,
-				maxOutputTokens: 512,
-				responseMimeType: 'application/json',
-				responseSchema: conceptExtractionSchema,
-				systemInstruction
-			},
-			contents: [{ role: 'user', parts: [{ text: isGerman ? `Analysiere diese Nachricht und extrahiere GFK-relevante Konzepte:\n\n"${message}"` : `Analyze this message and extract NVC-relevant concepts:\n\n"${message}"` }] }]
-		});
-
-		// Parse concept extraction result
+		// Parse concept extraction result (falls back to the raw message on errors)
 		let searchQuery: string = message;
 		let extractedConcepts: string[] = [];
 
 		try {
-			const responseText = conceptResult.text || '{}';
-			const cleanedText = responseText.replace(/```json\n?/g, '').replace(/```\n?/g, '');
-			const parsed = JSON.parse(cleanedText);
+			const parsed = await chatCompleteJson<{ searchQuery: string; extractedConcepts: string[] }>({
+				model: MODEL_FAST,
+				temperature: 0.3,
+				maxTokens: 512,
+				context: 'nvc_query_rewriting',
+				jsonSchema: { name: 'nvc_query_rewriting', schema: conceptExtractionSchema },
+				messages: [
+					{ role: 'system', content: systemInstruction },
+					{ role: 'user', content: isGerman ? `Analysiere diese Nachricht und extrahiere GFK-relevante Konzepte:\n\n"${message}"` : `Analyze this message and extract NVC-relevant concepts:\n\n"${message}"` }
+				]
+			});
 			searchQuery = parsed.searchQuery || message;
 			extractedConcepts = Array.isArray(parsed.extractedConcepts) ? parsed.extractedConcepts : [];
 		} catch (parseError) {

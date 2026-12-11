@@ -58,6 +58,28 @@ export const memories = pgTable("memories", {
 	index("user_type_idx").using("btree", table.userId.asc().nullsLast().op("text_ops"), table.type.asc().nullsLast().op("text_ops")),
 ]);
 
+/**
+ * People in a user's life (entity-resolved from memory extraction).
+ * The relational row is the source of truth for person identity; the AGE graph
+ * mirrors it as a :Person vertex (see src/lib/graph.ts) and holds the edges:
+ * (Memory)-[:ABOUT]->(Person), (Memory)-[:EXPRESSES]->(Need), (Person)-[:LINK]->(Person).
+ */
+export const people = pgTable("people", {
+	id: uuid().defaultRandom().primaryKey().notNull(),
+	userId: text("user_id").notNull(),
+	canonicalName: text("canonical_name").notNull(),
+	aliases: text().array(), // name variants the user has used ("Lisa", "meine Freundin Lisa", ...)
+	relationshipType: text("relationship_type").default("other").notNull(), // partner|family|friend|work|authority|other (free-form)
+	context: text(), // short free-text relationship summary
+	status: text().default("active").notNull(), // active|ended
+	embedding: vector({ dimensions: 768 }), // embedding of "name: context" for fuzzy mention matching
+	created: timestamp({ mode: 'string' }).defaultNow().notNull(),
+	updated: timestamp({ mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	index("people_user_idx").using("btree", table.userId.asc().nullsLast().op("text_ops")),
+	index("people_embedding_idx").using("hnsw", table.embedding.asc().nullsLast().op("vector_cosine_ops")),
+]);
+
 export const verification = pgTable("verification", {
 	id: text().primaryKey().notNull(),
 	identifier: text().notNull(),
@@ -706,4 +728,92 @@ export const emailTemplateVersions = pgTable("email_template_versions", {
 		name: "email_template_versions_template_id_fk"
 	}).onDelete("cascade"),
 	index("email_template_versions_template_idx").using("btree", table.templateId.asc().nullsLast().op("uuid_ops")),
+]);
+
+/**
+ * Couples foundation (Phase 1).
+ * A couple has at most 2 members; a user is in at most one couple
+ * (enforced by couple_members_user_unique).
+ */
+export const couples = pgTable("couples", {
+	id: uuid().defaultRandom().primaryKey().notNull(),
+	name: text(), // optional display name, e.g. "Anna & Ben"
+	createdAt: timestamp("created_at", { mode: 'string' }).defaultNow().notNull(),
+	updatedAt: timestamp("updated_at", { mode: 'string' }).defaultNow().notNull(),
+});
+
+export const coupleMembers = pgTable("couple_members", {
+	id: uuid().defaultRandom().primaryKey().notNull(),
+	coupleId: uuid("couple_id").notNull(),
+	userId: text("user_id").notNull(),
+	role: text().default('partner_a').notNull(), // 'partner_a' (creator) | 'partner_b' (invitee)
+	joinedAt: timestamp("joined_at", { mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	foreignKey({
+		columns: [table.coupleId],
+		foreignColumns: [couples.id],
+		name: "couple_members_couple_id_couples_id_fk",
+	}).onDelete("cascade"),
+	foreignKey({
+		columns: [table.userId],
+		foreignColumns: [user.id],
+		name: "couple_members_user_id_user_id_fk",
+	}).onDelete("cascade"),
+	unique("couple_members_user_unique").on(table.userId), // one active couple per user
+	unique("couple_members_couple_user_unique").on(table.coupleId, table.userId),
+	index("couple_members_couple_idx").using("btree", table.coupleId.asc().nullsLast().op("uuid_ops")),
+]);
+
+export const coupleInvites = pgTable("couple_invites", {
+	id: uuid().defaultRandom().primaryKey().notNull(),
+	coupleId: uuid("couple_id").notNull(),
+	code: text().notNull(), // 8 chars from an unambiguous alphabet (no 0/O/1/I/L)
+	createdBy: text("created_by").notNull(),
+	expiresAt: timestamp("expires_at", { mode: 'string' }).notNull(), // 7 days after creation
+	acceptedBy: text("accepted_by"), // set when the partner joins
+	createdAt: timestamp("created_at", { mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	foreignKey({
+		columns: [table.coupleId],
+		foreignColumns: [couples.id],
+		name: "couple_invites_couple_id_couples_id_fk",
+	}).onDelete("cascade"),
+	unique("couple_invites_code_unique").on(table.code),
+	index("couple_invites_couple_idx").using("btree", table.coupleId.asc().nullsLast().op("uuid_ops")),
+]);
+
+/** Phase-2 sessions (fight/checkin/exercise) — schema now, used later. */
+export const coupleSessions = pgTable("couple_sessions", {
+	id: uuid().defaultRandom().primaryKey().notNull(),
+	coupleId: uuid("couple_id").notNull(),
+	type: text().notNull(), // 'fight' | 'checkin' | 'exercise'
+	phase: text().default('created').notNull(),
+	state: jsonb("state").$type<any>(),
+	createdBy: text("created_by").notNull(),
+	createdAt: timestamp("created_at", { mode: 'string' }).defaultNow().notNull(),
+	completedAt: timestamp("completed_at", { mode: 'string' }),
+}, (table) => [
+	foreignKey({
+		columns: [table.coupleId],
+		foreignColumns: [couples.id],
+		name: "couple_sessions_couple_id_couples_id_fk",
+	}).onDelete("cascade"),
+	index("couple_sessions_couple_idx").using("btree", table.coupleId.asc().nullsLast().op("uuid_ops")),
+]);
+
+/** Audit trail of couple-level events (e.g. 'partner_joined'). */
+export const coupleEvents = pgTable("couple_events", {
+	id: uuid().defaultRandom().primaryKey().notNull(),
+	coupleId: uuid("couple_id").notNull(),
+	type: text().notNull(), // e.g. 'partner_joined'
+	actorUserId: text("actor_user_id").notNull(),
+	payload: jsonb("payload").$type<any>(),
+	createdAt: timestamp("created_at", { mode: 'string' }).defaultNow().notNull(),
+}, (table) => [
+	foreignKey({
+		columns: [table.coupleId],
+		foreignColumns: [couples.id],
+		name: "couple_events_couple_id_couples_id_fk",
+	}).onDelete("cascade"),
+	index("couple_events_couple_idx").using("btree", table.coupleId.asc().nullsLast().op("uuid_ops")),
 ]);

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import { getAiClient } from '../lib/gemini.js';
+import { chatComplete, chatCompleteJson, MODEL_CHAT } from '../lib/llm.js';
 
 const ai = new Hono();
 
@@ -15,27 +15,7 @@ ai.post('/check-judgement', async (c: Context) => {
 		console.log('text', text);
 		console.log('lang', lang);
 
-		// TODO: Initialize AI model (Gemini or other)
-		// const safetySettings = [
-		//   { category: HarmCategory.HARM_CATEGORY_HARASSMENT, threshold: HarmBlockThreshold.BLOCK_NONE },
-		//   { category: HarmCategory.HARM_CATEGORY_HATE_SPEECH, threshold: HarmBlockThreshold.BLOCK_NONE },
-		// ];
-		//
-		// const chatSession = ai.chats.create({
-		//   model: "gemini-2.5-flash",
-		//   config: {
-		//     temperature: 0,
-		//     topP: 0.95,
-		//     topK: 64,
-		//     maxOutputTokens: 8192,
-		//     responseMimeType: "text/plain",
-		//     safetySettings,
-		//   },
-		//   history: [],
-		// });
-		//
-		// const result = await chatSession.sendMessage(text);
-		// const resultText = result.text;
+		// TODO: Initialize AI model (via chatComplete from '../lib/llm.js')
 
 		return c.json({ result: 'placeholder' }); // TODO: Use resultText
 	} catch (error) {
@@ -176,7 +156,7 @@ ai.post('/update-prompt-scores', async (c: Context) => {
 	}
 });
 
-import { trackTokenUsage, canUseTokens } from '../lib/token-usage.js';
+import { canUseTokens } from '../lib/token-usage.js';
 
 // POST /api/ai/learn/askQuestion - Ask AI a question based on user's answer
 ai.post('/learn/askQuestion', async (c: Context) => {
@@ -204,34 +184,20 @@ ai.post('/learn/askQuestion', async (c: Context) => {
 
 		console.log('systemPrompt', systemPrompt);
 
-		const ai = getAiClient();
-		const modelName = 'gemini-2.5-flash';
 		const prompt = `Question: ${question}\n\nUser's Answer: ${userAnswer}`;
 
-		const result = await ai.models.generateContent({
-			model: modelName,
-			config: {
-				systemInstruction: systemPrompt,
-				temperature: 0.7,
-				maxOutputTokens: 4000,
-			},
-			contents: [{ role: 'user', parts: [{ text: prompt }] }],
-			posthogDistinctId: user.id,
-			posthogProperties: { context: 'learn_question' }
+		const result = await chatComplete({
+			model: MODEL_CHAT,
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: prompt }
+			],
+			temperature: 0.7,
+			maxTokens: 4000,
+			userId: user.id,
+			context: 'learn_ask_question'
 		});
 		const response = result.text;
-
-		// Track token usage
-		if ((result as any).response?.usageMetadata) {
-			const usage = (result as any).response.usageMetadata;
-			await trackTokenUsage({
-				userId: user.id,
-				context: 'learn_question',
-				model: modelName,
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: usage.candidatesTokenCount || 0,
-			});
-		}
 
 		if (!response) {
 			throw new Error('No response from AI');
@@ -328,61 +294,27 @@ Erstelle eine einfühlsame Zusammenfassung dieser Selbstreflexion, die der Perso
 			return c.json({ error: 'Invalid step parameter' }, 400);
 		}
 
-		const aiClient = getAiClient();
-		const modelName = 'gemini-2.5-flash';
-
-		console.log('Sending message to Gemini:', prompt.substring(0, 100) + '...');
-		const result = await aiClient.models.generateContent({
-			model: modelName,
-			config: {
-				systemInstruction: systemPrompt,
-				temperature: 0.7,
-				maxOutputTokens: 8192,
-			},
-			contents: [{ role: 'user', parts: [{ text: prompt }] }],
-			posthogDistinctId: user.id,
-			posthogProperties: { context: 'feelings_detective' }
+		console.log('Sending message to LLM:', prompt.substring(0, 100) + '...');
+		const result = await chatComplete({
+			model: MODEL_CHAT,
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: prompt }
+			],
+			temperature: 0.7,
+			maxTokens: 8192,
+			userId: user.id,
+			context: 'learn_feelings_detective'
 		});
-		console.log('Gemini result:', result);
+		console.log('LLM result:', result);
 
-		// Track token usage
-		if ((result as any).response?.usageMetadata) {
-			const usage = (result as any).response.usageMetadata;
-			await trackTokenUsage({
-				userId: user.id,
-				context: 'feelings_detective',
-				model: modelName,
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: usage.candidatesTokenCount || 0,
-			});
-		}
-
-		// Extract text from the response - handle both direct text and candidates structure
-		let response = result.text;
-
-		// If result.text is undefined, try to extract from candidates
-		if (!response && result.candidates && result.candidates.length > 0) {
-			const candidate = result.candidates[0];
-			if (candidate.content && candidate.content.parts && candidate.content.parts.length > 0) {
-				response = candidate.content.parts[0].text;
-			}
-		}
-
-		// Additional fallback: try to extract from response object directly
-		if (!response && (result as any).response?.candidates?.[0]?.content?.parts?.[0]?.text) {
-			response = (result as any).response.candidates[0].content.parts[0].text;
-		}
+		// Extract text from the response
+		const response = result.text;
 
 		console.log('Extracted text:', response);
 
 		if (!response || response.trim() === '') {
-			console.error('Empty response from Gemini. Full result:', JSON.stringify(result, null, 2));
-			console.error('Finish reason:', result.candidates?.[0]?.finishReason);
-
-			// Provide specific error messages based on finish reason
-			if (result.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
-				throw new Error('AI response was cut off due to length limit. Please try again.');
-			}
+			console.error('Empty response from LLM. Full result:', JSON.stringify(result, null, 2));
 
 			throw new Error('No response from AI');
 		}
@@ -471,38 +403,22 @@ Erstelle eine einfühlsame Zusammenfassung dieser Selbstreflexion, die der Perso
 			return c.json({ error: 'Invalid step parameter' }, 400);
 		}
 
-		const aiClient = getAiClient();
-
-		console.log('NeedsDetective: Sending message to Gemini:', prompt.substring(0, 100) + '...');
-		const result = await aiClient.models.generateContent({
-			model: 'gemini-2.5-flash',
-			config: {
-				systemInstruction: systemPrompt,
-				temperature: 0.7,
-				maxOutputTokens: 8192,
-			},
-			contents: [{ role: 'user', parts: [{ text: prompt }] }],
-			posthogDistinctId: user.id,
-			posthogProperties: { context: 'needs_detective' }
+		console.log('NeedsDetective: Sending message to LLM:', prompt.substring(0, 100) + '...');
+		const result = await chatComplete({
+			model: MODEL_CHAT,
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: prompt }
+			],
+			temperature: 0.7,
+			maxTokens: 8192,
+			userId: user.id,
+			context: 'learn_needs_detective'
 		});
 
-		let response = result.text;
-
-		if (!response && result.candidates && result.candidates.length > 0) {
-			const candidate = result.candidates[0];
-			if (candidate.content && candidate.content.parts && candidate.content.parts.length > 0) {
-				response = candidate.content.parts[0].text;
-			}
-		}
-
-		if (!response && (result as any).response?.candidates?.[0]?.content?.parts?.[0]?.text) {
-			response = (result as any).response.candidates[0].content.parts[0].text;
-		}
+		const response = result.text;
 
 		if (!response || response.trim() === '') {
-			if (result.candidates?.[0]?.finishReason === 'MAX_TOKENS') {
-				throw new Error('AI response was cut off due to length limit. Please try again.');
-			}
 			throw new Error('No response from AI');
 		}
 
@@ -546,42 +462,40 @@ Antworte ausschließlich mit dem JSON-Array, keine zusätzlichen Erklärungen.`;
 
 		const prompt = `${inst}\n\nSatz: ${sentence.trim()}`;
 
-		const aiClient = getAiClient();
-		const result = await aiClient.models.generateContent({
-			model: 'gemini-2.5-flash',
-			config: {
-				systemInstruction: systemPrompt,
-				temperature: 0.5,
-				maxOutputTokens: 1024,
+		const parsed = await chatCompleteJson<any>({
+			model: MODEL_CHAT,
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: prompt }
+			],
+			temperature: 0.5,
+			maxTokens: 1024,
+			jsonSchema: {
+				name: 'needs_rubiks_cube',
+				schema: {
+					type: 'object',
+					properties: {
+						needs: {
+							type: 'array',
+							description: 'Liste der zugrunde liegenden Bedürfnisse',
+							items: { type: 'string' }
+						}
+					},
+					required: ['needs'],
+					additionalProperties: false
+				}
 			},
-			contents: [{ role: 'user', parts: [{ text: prompt }] }],
-			posthogDistinctId: user.id,
-			posthogProperties: { context: 'needs_rubiks_cube' }
+			userId: user.id,
+			context: 'learn_needs_rubiks_cube'
 		});
-		let response = result.text;
 
-		if (!response && result.candidates && result.candidates.length > 0) {
-			const candidate = result.candidates[0];
-			if (candidate.content && candidate.content.parts && candidate.content.parts.length > 0) {
-				response = candidate.content.parts[0].text;
-			}
-		}
-
-		if (!response || response.trim() === '') {
-			throw new Error('No response from AI');
-		}
-
-		// Parse JSON array from response (may be wrapped in markdown code blocks)
+		// Unwrap the needs array from the object schema root;
+		// tolerate a bare array in case the provider ignored the schema.
 		let needs: string[] = [];
-		const trimmed = response.trim();
-		const jsonMatch = trimmed.match(/\[[\s\S]*\]/);
-		if (jsonMatch) {
-			try {
-				needs = JSON.parse(jsonMatch[0]);
-				if (!Array.isArray(needs)) needs = [];
-			} catch {
-				needs = trimmed.split(/[,\n]/).map((s: string) => s.replace(/^["'\s\-•]+|["'\s\-•]+$/g, '').trim()).filter(Boolean);
-			}
+		if (Array.isArray(parsed)) {
+			needs = parsed;
+		} else if (parsed && Array.isArray(parsed.needs)) {
+			needs = parsed.needs;
 		}
 
 		return c.json({ needs });

@@ -1,61 +1,16 @@
 /**
- * Gemini AI client for chat functionality
+ * Chat AI helpers (OpenRouter via llm.ts).
+ * Ported from the former legacy AI client (now deleted).
  */
 
-import 'dotenv/config';
-import { GoogleGenAI as GoogleGenAI_PostHog } from '@posthog/ai';
-import { GoogleGenAI as GoogleGenAI_Official } from '@google/genai';
-import { PostHog } from 'posthog-node';
+import {
+	chatComplete,
+	chatCompleteJson,
+	type ChatMessage,
+	MODEL_CHAT,
+	MODEL_FAST
+} from './llm.js';
 import type { HistoryEntry } from './encryption.js';
-
-// Lazy-initialized so env is loaded (e.g. dotenv) before we read POSTHOG_API_KEY
-let posthogClient: PostHog | null = null;
-
-function getPosthogClient(): PostHog | null {
-	if (posthogClient === null && process.env.POSTHOG_API_KEY) {
-		posthogClient = new PostHog(
-			process.env.POSTHOG_API_KEY,
-			{ host: process.env.POSTHOG_HOST || 'https://eu.i.posthog.com' }
-		);
-	}
-	return posthogClient;
-}
-
-/** Use this in other modules to only add posthog* params when PostHog is enabled. */
-export function isPostHogEnabled(): boolean {
-	return !!getPosthogClient();
-}
-
-// Initialize Gemini AI client
-// We use 'any' type here because the two clients have slightly different interfaces (wrapper vs official)
-// but we only use common methods like models.generateContent
-let aiClient: any | null = null;
-
-function getAiClient(): any {
-	if (!aiClient) {
-		const apiKey = process.env.GEMINI_API_KEY;
-		if (!apiKey) {
-			throw new Error('GEMINI_API_KEY environment variable is required');
-		}
-		
-		const phClient = getPosthogClient();
-		if (phClient) {
-			console.log('Initializing Gemini with PostHog analytics');
-			aiClient = new GoogleGenAI_PostHog({
-				apiKey,
-				posthog: phClient
-			});
-		} else {
-			console.warn('PostHog API key not found, initializing Gemini without analytics');
-			// Use the official client directly to avoid bugs in the wrapper when PostHog is missing
-			aiClient = new GoogleGenAI_Official({ apiKey });
-		}
-	}
-	return aiClient;
-}
-
-// Export the client for use in other modules
-export { getAiClient };
 
 // Path Switching Analysis Types
 export type PathSwitchAnalysis = {
@@ -67,11 +22,11 @@ export type PathSwitchAnalysis = {
 };
 
 /**
- * Convert database history to Gemini format with sliding window
+ * Convert database history to chat messages with sliding window
  * Filters out path markers and keeps only recent conversational messages
  */
-export function convertHistoryToGemini(dbHistory: HistoryEntry[], maxMessages: number = 20) {
-	const filtered = dbHistory
+export function convertHistoryToMessages(dbHistory: HistoryEntry[], maxMessages: number = 20): ChatMessage[] {
+	const filtered: ChatMessage[] = dbHistory
 		// Filter out path markers and other non-conversational entries
 		.filter(entry =>
 			!entry.pathMarker &&
@@ -81,15 +36,15 @@ export function convertHistoryToGemini(dbHistory: HistoryEntry[], maxMessages: n
 			entry.parts[0]?.text &&
 			entry.parts[0].text.trim() !== ''
 		)
-		// Convert to Gemini format
-		.map(entry => ({
-			role: entry.role,
-			parts: entry.parts
+		// Convert to chat format ('model' -> 'assistant')
+		.map((entry): ChatMessage => ({
+			role: entry.role === 'model' ? 'assistant' : 'user',
+			content: entry.parts[0].text
 		}));
 
 	// Implement sliding window: keep only the most recent messages
 	if (filtered.length <= maxMessages) {
-		// Ensure first message is from user (Gemini requirement)
+		// Ensure first message is from user (provider requirement)
 		if (filtered.length > 0 && filtered[0].role !== 'user') {
 			const firstUserIndex = filtered.findIndex(msg => msg.role === 'user');
 			if (firstUserIndex > 0) {
@@ -101,7 +56,7 @@ export function convertHistoryToGemini(dbHistory: HistoryEntry[], maxMessages: n
 
 	const recentMessages = filtered.slice(-maxMessages);
 
-	// Ensure first message is from user (Gemini requirement)
+	// Ensure first message is from user (provider requirement)
 	if (recentMessages.length > 0 && recentMessages[0].role !== 'user') {
 		const firstUserIndex = recentMessages.findIndex(msg => msg.role === 'user');
 		if (firstUserIndex > 0) {
@@ -112,8 +67,6 @@ export function convertHistoryToGemini(dbHistory: HistoryEntry[], maxMessages: n
 	return recentMessages;
 }
 
-import { trackTokenUsage } from './token-usage.js';
-
 export async function getAiResponse(
 	message: string,
 	history: HistoryEntry[],
@@ -122,76 +75,35 @@ export async function getAiResponse(
 	chatId?: string
 ): Promise<string> {
 	try {
-		const ai = getAiClient();
-		const modelName = 'gemini-2.5-flash';
+		// Convert history to chat messages
+		const historyMessages = convertHistoryToMessages(history);
 
-		// Convert history to Gemini format
-		const geminiHistory = convertHistoryToGemini(history);
-
-		console.log('Sending to Gemini:', {
+		console.log('Sending to AI:', {
 			messageLength: message.length,
-			historyLength: geminiHistory.length,
+			historyLength: historyMessages.length,
 			systemInstructionLength: systemInstruction.length
 		});
 
-		// Create contents array from history and new message
-		const contents = [
-			...geminiHistory,
-			{
-				role: 'user',
-				parts: [{ text: message }]
-			}
+		// Create messages array from history and new message
+		const messages: ChatMessage[] = [
+			{ role: 'system', content: systemInstruction },
+			...historyMessages,
+			{ role: 'user', content: message }
 		];
 
-		const requestOptions: any = {
-			model: modelName,
-			config: {
-				temperature: 0.7,
-				topP: 0.95,
-				topK: 64,
-				maxOutputTokens: 8192,
-				systemInstruction
-			},
-			contents
-		};
+		const result = await chatComplete({
+			messages,
+			model: MODEL_CHAT,
+			temperature: 0.7,
+			maxTokens: 8192,
+			userId,
+			chatId,
+			context: 'chat_message'
+		});
 
-		// Only add PostHog params if we are using the PostHog-wrapped client
-		if (getPosthogClient()) {
-			requestOptions.posthogDistinctId = userId;
-			requestOptions.posthogTraceId = chatId;
-			requestOptions.posthogProperties = { 
-				application: 'empathy-link-backend',
-				context: 'chat_message'
-			};
-		}
+		const responseText = result.text;
 
-		// Both clients support models.generateContent, but PostHog wrapper adds extra params
-		const result = await ai.models.generateContent(requestOptions);
-
-		// Track token usage
-		// Official SDK puts usageMetadata in response directly sometimes, or usageMetadata property
-		// Wrapper puts it in response.usageMetadata
-		let usage: any;
-		if ((result as any).response?.usageMetadata) {
-			usage = (result as any).response.usageMetadata;
-		} else if ((result as any).usageMetadata) {
-			usage = (result as any).usageMetadata;
-		}
-
-		if (usage) {
-			await trackTokenUsage({
-				userId,
-				chatId,
-				context: 'chat_message',
-				model: modelName,
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: usage.candidatesTokenCount || 0,
-			});
-		}
-
-		const responseText = result.text || '';
-
-		console.log('Gemini response received:', {
+		console.log('AI response received:', {
 			responseLength: responseText.length,
 			truncated: responseText.substring(0, 100) + '...'
 		});
@@ -203,8 +115,9 @@ export async function getAiResponse(
 
 		// Return a friendly error message
 		if (error instanceof Error) {
-			if (error.message.includes('API key')) {
-				throw new Error('AI service not configured. Please add GEMINI_API_KEY to environment.');
+			// Configuration errors are thrown as-is
+			if (error.message.includes('API key') || error.message.includes('environment variable is required')) {
+				throw error;
 			}
 			if (error.message.includes('quota') || error.message.includes('limit')) {
 				throw new Error('AI service temporarily unavailable. Please try again in a moment.');
@@ -267,8 +180,6 @@ export async function analyzePathSwitchingIntent(
 	console.log('::analyzePathSwitchingIntent - Received currentPath:', currentPath);
 	console.log('::analyzePathSwitchingIntent - User message:', message);
 	try {
-		const ai = getAiClient();
-
 		const systemPrompt = `Du bist ein Experte für Gesprächsanalyse und Gewaltfreie Kommunikation. Analysiere, ob der Nutzer zu einem anderen Gesprächspfad wechseln möchte.
 
 Aktueller Pfad: ${currentPath}
@@ -348,54 +259,32 @@ ${recentHistory.slice(-4).map(h => `${h.role}: ${h.content}`).join('\n')}
 
 Analysiere diese Nachricht und bestimme, ob der Nutzer vom aktuellen Pfad "${currentPath}" zu einem anderen Pfad wechseln möchte.`;
 
-		const requestOptions: any = {
-			model: 'gemini-2.5-flash',
-			config: {
-				temperature: 0.1,
-				systemInstruction: systemPrompt
-			},
-			contents: [{ role: 'user', parts: [{ text: contextMessage }] }]
-		};
+		const analysis = await chatCompleteJson<PathSwitchAnalysis>({
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: contextMessage }
+			],
+			model: MODEL_FAST,
+			temperature: 0.1,
+			userId,
+			context: 'path_switching',
+			jsonSchema: {
+				name: 'path_switch_analysis',
+				schema: {
+					type: 'object',
+					properties: {
+						shouldSwitch: { type: 'boolean' },
+						confidence: { type: 'number' },
+						suggestedPath: { type: ['string', 'null'] },
+						reason: { type: 'string' },
+						currentPathComplete: { type: 'boolean' }
+					},
+					required: ['shouldSwitch', 'confidence', 'suggestedPath', 'reason', 'currentPathComplete'],
+					additionalProperties: false
+				}
+			}
+		});
 
-		if (getPosthogClient()) {
-			requestOptions.posthogProperties = { 
-				context: 'path_switching',
-				currentPath
-			};
-			if (userId) requestOptions.posthogDistinctId = userId;
-		}
-
-		// @ts-ignore
-		const result = await ai.models.generateContent(requestOptions);
-
-		// Track token usage
-		let usage: any;
-		if ((result as any).response?.usageMetadata) {
-			usage = (result as any).response.usageMetadata;
-		} else if ((result as any).usageMetadata) {
-			usage = (result as any).usageMetadata;
-		}
-
-		if (usage) {
-			await trackTokenUsage({
-				context: 'path_switching',
-				model: 'gemini-2.5-flash',
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: usage.candidatesTokenCount || 0,
-			});
-		}
-
-		const responseText = result.text || '{}';
-
-		// Clean the response text
-		let cleanedResponseText = responseText.trim();
-		if (cleanedResponseText.startsWith('```json')) {
-			cleanedResponseText = cleanedResponseText.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-		} else if (cleanedResponseText.startsWith('```')) {
-			cleanedResponseText = cleanedResponseText.replace(/^```\s*/, '').replace(/\s*```$/, '');
-		}
-
-		const analysis = JSON.parse(cleanedResponseText) as PathSwitchAnalysis;
 		console.log('🔍 Path switching analysis result:');
 		console.log('   Current path (from parameter):', currentPath);
 		console.log('   Should switch:', analysis.shouldSwitch);
@@ -427,8 +316,6 @@ export type SafetySeverity = 'none' | 'moderate' | 'severe';
  */
 export async function classifySafetyRisk(message: string, userId?: string): Promise<SafetySeverity> {
 	try {
-		const ai = getAiClient();
-
 		const systemPrompt = `Du bist ein Experte für psychische Gesundheit und Krisenerkennung. Deine Aufgabe: Beurteile EINZIG die Schwere von Hinweisen auf psychische Instabilität, Selbstverletzung oder Suizidalität in einer Nutzernachricht.
 
 WICHTIG: Du speicherst oder loggst NIEMALS den Nachrichteninhalt. Du gibst NUR einen von drei Werten zurück.
@@ -454,49 +341,28 @@ Beispiele (nur zur Orientierung, nicht exhaustive):
 Antworte AUSSCHLIESSLICH mit einem JSON-Objekt, sonst nichts:
 {"severity":"none"|"moderate"|"severe"}`;
 
-		const requestOptions: any = {
-			model: 'gemini-2.5-flash',
-			config: {
-				temperature: 0.1,
-				systemInstruction: systemPrompt
-			},
-			contents: [{ role: 'user', parts: [{ text: `Nachricht zur Bewertung:\n${message}` }] }]
-		};
+		const parsed = await chatCompleteJson<{ severity?: string }>({
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: `Nachricht zur Bewertung:\n${message}` }
+			],
+			model: MODEL_FAST,
+			temperature: 0.1,
+			userId,
+			context: 'safety_check',
+			jsonSchema: {
+				name: 'safety_severity',
+				schema: {
+					type: 'object',
+					properties: {
+						severity: { type: 'string', enum: ['none', 'moderate', 'severe'] }
+					},
+					required: ['severity'],
+					additionalProperties: false
+				}
+			}
+		});
 
-		if (getPosthogClient()) {
-			requestOptions.posthogProperties = {
-				context: 'safety_check'
-			};
-			if (userId) requestOptions.posthogDistinctId = userId;
-		}
-
-		// @ts-ignore
-		const result = await ai.models.generateContent(requestOptions);
-		
-		// Track token usage
-		let usage: any;
-		if ((result as any).response?.usageMetadata) {
-			usage = (result as any).response.usageMetadata;
-		} else if ((result as any).usageMetadata) {
-			usage = (result as any).usageMetadata;
-		}
-
-		if (usage) {
-			await trackTokenUsage({
-				context: 'safety_check',
-				model: 'gemini-2.5-flash',
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: usage.candidatesTokenCount || 0,
-			});
-		}
-
-		const responseText = result.text || '{"severity":"none"}';
-
-		let cleaned = responseText.trim();
-		if (cleaned.startsWith('```json')) cleaned = cleaned.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-		else if (cleaned.startsWith('```')) cleaned = cleaned.replace(/^```\s*/, '').replace(/\s*```$/, '');
-
-		const parsed = JSON.parse(cleaned) as { severity?: string };
 		const severity = parsed?.severity;
 		if (severity === 'severe' || severity === 'moderate') {
 			return severity;

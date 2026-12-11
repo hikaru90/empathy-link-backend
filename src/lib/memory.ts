@@ -3,25 +3,12 @@
  * Based on empathy-link implementation
  */
 
-import { GoogleGenAI } from '@google/genai';
 import { db } from './db.js';
+import { generateEmbedding as generateProviderEmbedding } from './embeddings.js';
+import { removeMemoryNodes } from './graph.js';
 import { memories } from '../../drizzle/schema.js';
 import { sql, desc, and, eq, inArray } from 'drizzle-orm';
 import 'dotenv/config';
-
-// Initialize Gemini client for embeddings
-let genaiClient: GoogleGenAI | null = null;
-
-function getGenAIClient(): GoogleGenAI {
-	if (!genaiClient) {
-		const apiKey = process.env.GEMINI_API_KEY;
-		if (!apiKey) {
-			throw new Error('GEMINI_API_KEY environment variable is required');
-		}
-		genaiClient = new GoogleGenAI({ apiKey });
-	}
-	return genaiClient;
-}
 
 // Memory type configuration
 export const MEMORY_CONFIG = {
@@ -54,37 +41,12 @@ export interface Memory {
 }
 
 /**
- * Generate text embedding using Gemini
+ * Generate a text embedding (delegates to the Qwen embeddings provider via
+ * './embeddings.js'; vectors use EMBEDDINGS_DIMENSIONS, default 768).
  */
 export async function generateEmbedding(text: string): Promise<number[]> {
 	try {
-		const genai = getGenAIClient();
-
-		const response = await genai.models.embedContent({
-			model: 'gemini-embedding-001',
-			contents: text,
-			config: {
-				outputDimensionality: 768
-			}
-		});
-
-		// Check both singular and plural forms (SDK might use either)
-		let values: number[] | undefined;
-		if (response.embeddings && Array.isArray(response.embeddings) && response.embeddings.length > 0) {
-			values = response.embeddings[0].values;
-		} else if ((response as any).embedding?.values) {
-			values = (response as any).embedding.values;
-		}
-
-		if (!values || !Array.isArray(values)) {
-			console.error('Response structure:', JSON.stringify(response, null, 2));
-			throw new Error('No embeddings returned from API');
-		}
-		if (!values || !Array.isArray(values)) {
-			throw new Error('No embedding values returned from API');
-		}
-
-		return values as number[];
+		return await generateProviderEmbedding(text);
 	} catch (error) {
 		console.error('Embedding generation failed:', error);
 		throw new Error('Failed to generate embedding');
@@ -378,6 +340,7 @@ export async function deleteMemory(memoryId: string, userId: string): Promise<bo
 		await db
 			.delete(memories)
 			.where(and(eq(memories.id, memoryId), eq(memories.userId, userId)));
+		await removeMemoryNodes([memoryId]);
 
 		console.log(`🗑️ Deleted memory ${memoryId}`);
 		return true;
@@ -402,6 +365,7 @@ export async function deleteMemories(memoryIds: string[], userId: string): Promi
 				inArray(memories.id, memoryIds),
 				eq(memories.userId, userId)
 			));
+		await removeMemoryNodes(memoryIds);
 
 		console.log(`🗑️ Deleted ${memoryIds.length} memories`);
 		return true;

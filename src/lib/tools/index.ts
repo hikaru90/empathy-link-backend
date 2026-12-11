@@ -2,12 +2,11 @@
  * Tool Registry - Central registry for all available tools
  */
 
-import { Type } from '@google/genai';
-import type { PathSwitchAnalysis } from '../gemini.js';
+import type { PathSwitchAnalysis } from '../chat.js';
+import { analyzePathSwitchingIntent } from '../chat.js';
 import { searchSimilarMemories } from '../memory.js';
 import { extractNVCFromMessage } from '../ai-tools.js';
 import { retrieveNVCKnowledge } from '../ai-tools.js';
-import { analyzePathSwitchingIntent } from '../gemini.js';
 import type { HistoryEntry } from '../encryption.js';
 
 export interface ToolCall {
@@ -38,18 +37,18 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
 		name: 'search_memories',
 		description: 'Search user\'s personal memories for relevant context. Use when user mentions past experiences, relationships, or personal history.',
 		parameters: {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				query: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Search query to find relevant memories'
 				},
 				limit: {
-					type: Type.NUMBER,
+					type: 'number',
 					description: 'Maximum number of results (default: 3)'
 				},
 				minSimilarity: {
-					type: Type.NUMBER,
+					type: 'number',
 					description: 'Minimum similarity threshold (default: 0.7)'
 				}
 			},
@@ -68,14 +67,14 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
 		name: 'extract_nvc_components',
 		description: 'Extract NVC components (observation, feelings, needs, request) from a message. Use when user explicitly mentions feelings, needs, observations, or requests.',
 		parameters: {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				message: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Message to analyze for NVC components'
 				},
 				locale: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Language code (default: "de")'
 				}
 			},
@@ -92,27 +91,27 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
 		name: 'retrieve_nvc_knowledge',
 		description: 'Retrieve relevant NVC knowledge from the knowledge base. Use when user asks about NVC concepts, needs guidance, or when teaching moments are detected.',
 		parameters: {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				query: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Search query for NVC knowledge (AI can optimize this based on context)'
 				},
 				limit: {
-					type: Type.NUMBER,
+					type: 'number',
 					description: 'Maximum number of results (default: 3)'
 				},
 				minSimilarity: {
-					type: Type.NUMBER,
+					type: 'number',
 					description: 'Minimum similarity threshold (default: 0.7)'
 				},
 				category: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Filter by category (optional)'
 				},
 				tags: {
-					type: Type.ARRAY,
-					items: { type: Type.STRING },
+					type: 'array',
+					items: { type: 'string' },
 					description: 'Filter by tags (optional)'
 				}
 			},
@@ -141,23 +140,23 @@ export const TOOL_REGISTRY: Record<string, ToolDefinition> = {
 		name: 'analyze_path_switch',
 		description: 'Determine if user wants to switch conversation paths. Use when user explicitly mentions switching topics, asks about different modes, or when current path seems complete.',
 		parameters: {
-			type: Type.OBJECT,
+			type: 'object',
 			properties: {
 				message: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Current user message'
 				},
 				currentPath: {
-					type: Type.STRING,
+					type: 'string',
 					description: 'Current conversation path'
 				},
 				recentHistory: {
-					type: Type.ARRAY,
+					type: 'array',
 					items: {
-						type: Type.OBJECT,
+						type: 'object',
 						properties: {
-							role: { type: Type.STRING },
-							content: { type: Type.STRING }
+							role: { type: 'string' },
+							content: { type: 'string' }
 						}
 					},
 					description: 'Last 4-6 messages for context'

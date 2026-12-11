@@ -3,14 +3,10 @@ import { tokenUsage, roleSettings } from '../../drizzle/schema.js';
 import { type InferInsertModel } from 'drizzle-orm';
 import { and, eq, sum, gte } from 'drizzle-orm';
 
-// Pricing per 1M tokens (as of Feb 2025, adjust as needed)
-// Using Gemini 1.5 Flash pricing as baseline if not specified
+// Pricing per 1M tokens (adjust as needed)
 const PRICING = {
-	'gemini-2.0-flash-lite-preview-02-05': { input: 0.10, output: 0.40 },
-	'gemini-2.0-pro-exp-02-05': { input: 0.10, output: 0.40 }, // Using flash pricing placeholder
-	'gemini-2.0-flash': { input: 0.10, output: 0.40 },
-	'gemini-1.5-flash': { input: 0.075, output: 0.30 },
-	'gemini-1.5-pro': { input: 3.50, output: 10.50 },
+	'typesafe/jev-router': { input: 1.0, output: 3.0 }, // router pricing is dynamic; rough estimate
+	'qwen/qwen3-30b-a3b-instruct-2507': { input: 0.10, output: 0.30 },
 	'default': { input: 0.10, output: 0.40 }
 };
 

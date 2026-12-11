@@ -7,6 +7,11 @@ import { eq } from "drizzle-orm";
 import 'dotenv/config';
 import type { Context } from 'hono';
 import * as schema from '../../drizzle/schema.js';
+import {
+  authDebug,
+  buildTrustedOrigins,
+  resolvePublicApiUrl,
+} from './auth-origins.js';
 import { db } from './db.js';
 
 /**
@@ -84,7 +89,7 @@ export async function sendVerificationEmail({ user, url, token }: { user: { emai
     
     // Set sender
     sendSmtpEmail.sender = {
-      name: 'Empathy-Link',
+      name: 'pause',
       email: process.env.BREVO_FROM_EMAIL || 'noreply@empathy-link.de',
     };
 
@@ -97,7 +102,7 @@ export async function sendVerificationEmail({ user, url, token }: { user: { emai
     const userName = user.name || 'Nutzer';
 
     // Set email content
-    let subject = 'Bestätige deine E-Mail-Adresse - Empathy-Link';
+    let subject = 'Bestätige deine E-Mail-Adresse - pause';
     let htmlContent = '';
     
     // Try to fetch template from DB
@@ -147,7 +152,7 @@ export async function sendVerificationEmail({ user, url, token }: { user: { emai
     const textContent = `
 Hallo ${userName}!
 
-Vielen Dank für deine Registrierung bei Empathy-Link. Um dein Konto zu aktivieren, 
+Vielen Dank für deine Registrierung bei pause. Um dein Konto zu aktivieren, 
 bitte bestätige deine E-Mail-Adresse, indem du auf den folgenden Link klickst:
 
 ${verificationUrl}
@@ -155,7 +160,7 @@ ${verificationUrl}
 Dieser Link ist 24 Stunden gültig. Falls du diese E-Mail nicht angefordert hast, 
 kannst du sie einfach ignorieren.
 
-© ${new Date().getFullYear()} Empathy-Link. Alle Rechte vorbehalten.
+© ${new Date().getFullYear()} pause. Alle Rechte vorbehalten.
     `.trim();
 
     sendSmtpEmail.htmlContent = htmlContent;
@@ -182,15 +187,9 @@ kannst du sie einfach ignorieren.
   }
 }
 
-// Dynamic base URL: Better Auth uses the request's Host (and forwarded headers) to build OAuth
-// redirect_uri. Behind proxies, ensure we prefer https in production so Secure cookies survive.
+// Better Auth uses the request Host (and forwarded headers) to build OAuth redirect_uri.
 const isProduction = process.env.NODE_ENV === 'production';
-const fallbackUrl = (
-  (isProduction
-    ? (process.env.BETTER_AUTH_URL || process.env.BACKEND_URL)
-    : (process.env.TAILSCALE_BACKEND_URL || process.env.BETTER_AUTH_URL || process.env.BACKEND_URL)
-  ) ?? ''
-).replace(/\/$/, '') || undefined;
+const fallbackUrl = resolvePublicApiUrl();
 
 const cookieSecure =
   isProduction || (fallbackUrl ? fallbackUrl.startsWith('https://') : false);
@@ -205,6 +204,7 @@ export const auth = betterAuth({
       'localhost:*',
       '*.clustercluster.de',
       '*.ts.net',
+      ...(fallbackUrl ? [new URL(fallbackUrl).host] : []),
     ],
     ...(fallbackUrl ? { fallback: fallbackUrl } : {}),
     protocol: cookieSecure ? 'https' : 'auto',
@@ -243,63 +243,8 @@ export const auth = betterAuth({
     sendVerificationEmail,
     autoSignInAfterVerification: true,
   },
-  trustedOrigins: async (request) => {
-    const staticOrigins = isProduction
-      ? [
-          'https://expo.clustercluster.de', // Production frontend
-          'https://appleid.apple.com', // Required for Sign in with Apple
-          'empathy-link://',
-        ]
-      : [
-          'http://localhost:8081',
-          'https://expo.clustercluster.de',
-          'https://appleid.apple.com',
-          'empathy-link://',
-        ];
-
-    if (!request) return staticOrigins;
-
-    const origin = request.headers.get('origin');
-    console.log('[Auth Debug] trustedOrigins called', {
-      origin: origin ?? '(no origin header)',
-      method: request.method,
-      url: request.url,
-    });
-
-    // In development, dynamically allow localhost, LAN IPs, Android emulator, and Tailscale tunnel frontend origins.
-    // When only the backend is behind a tunnel (app on localhost, API on tunnel URL), use the
-    // Bearer plugin: sign-in returns set-auth-token header; send Authorization: Bearer <token> on API requests.
-    if (process.env.NODE_ENV !== 'production' && origin) {
-      // Allow localhost on any port
-      if (/^http:\/\/localhost:\d+$/.test(origin)) {
-        const allowed = [...staticOrigins, origin];
-        console.log('[Auth Debug] trustedOrigins result: static + dynamic localhost', { allowed });
-        return allowed;
-      }
-      // Allow any local network IP (192.168.x.x) on any port
-      if (/^http:\/\/192\.168\.\d+\.\d+:\d+$/.test(origin)) {
-        const allowed = [...staticOrigins, origin];
-        console.log('[Auth Debug] trustedOrigins result: static + dynamic LAN', { allowed });
-        return allowed;
-      }
-      // Android emulator: 10.0.2.2 is the host machine from the emulator
-      if (/^https?:\/\/10\.0\.2\.2(:\d+)?$/.test(origin)) {
-        const allowed = [...staticOrigins, origin];
-        console.log('[Auth Debug] trustedOrigins result: static + Android emulator host', { allowed });
-        return allowed;
-      }
-      // Allow Tailscale tunnel origins (e.g. http://macbook-air.taild0bc12.ts.net:8081)
-      if (/^https?:\/\/[^/]+\.ts\.net(:\d+)?$/.test(origin)) {
-        const allowed = [...staticOrigins, origin];
-        console.log('[Auth Debug] trustedOrigins result: static + Tailscale', { allowed });
-        return allowed;
-      }
-    }
-
-    console.log('[Auth Debug] trustedOrigins result: static only (origin not in allowlist — may cause 403)', { origin: origin ?? '(none)', staticOrigins });
-    // Return static origins for production or if origin doesn't match patterns
-    return staticOrigins;
-  },
+  trustedOrigins: async (request) =>
+    buildTrustedOrigins(request, isProduction),
   advanced: {
     // Configure cookies:
     // - For cross-site frontends (e.g. localhost app → remote API), we need SameSite=None so XHR sends cookies.
@@ -323,7 +268,7 @@ export const auth = betterAuth({
 
 export const ensureAdmin = (c: Context) => {
   const user = c.get('user');
-  console.log('[Auth Debug] ensureAdmin', {
+  authDebug('ensureAdmin', {
     hasUser: !!user,
     userId: user?.id,
     role: user?.role,

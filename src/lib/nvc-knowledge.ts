@@ -3,26 +3,13 @@
  * Supports internationalization (DE/EN) with separate embeddings per language
  */
 
-import { GoogleGenAI, Type } from '@google/genai';
 import { db } from './db.js';
+import { generateEmbedding } from './embeddings.js';
+import { chatCompleteJson, MODEL_FAST } from './llm.js';
 import { nvcKnowledge, learnTopics, learnTopicVersions } from '../../drizzle/schema.js';
 import { sql, desc, and, eq, or, inArray, like } from 'drizzle-orm';
 import 'dotenv/config';
 import { randomUUID } from 'crypto';
-
-// Initialize Gemini client for embeddings
-let genaiClient: GoogleGenAI | null = null;
-
-function getGenAIClient(): GoogleGenAI {
-	if (!genaiClient) {
-		const apiKey = process.env.GEMINI_API_KEY;
-		if (!apiKey) {
-			throw new Error('GEMINI_API_KEY environment variable is required');
-		}
-		genaiClient = new GoogleGenAI({ apiKey });
-	}
-	return genaiClient;
-}
 
 export interface NVCKnowledgeEntry {
 	id: string;
@@ -76,57 +63,9 @@ export async function generateNVCEmbedding(
 	language: 'de' | 'en' = 'de'
 ): Promise<number[]> {
 	try {
-		const ai = getGenAIClient();
-		
 		// Format text for better embedding quality
 		const formattedText = `[NVC Knowledge ${language.toUpperCase()}] ${text}`;
-		const modelName = 'gemini-embedding-001';
-		
-		const response = await ai.models.embedContent({
-			model: modelName,
-			contents: formattedText,
-			config: {
-				outputDimensionality: 768
-			},
-			// @ts-ignore
-			posthogProperties: {
-				context: 'nvc_knowledge_embedding',
-				language
-			}
-		});
-
-		// Track token usage for embedding
-		// Note: The Google GenAI SDK might not return usage metadata for embeddings in the same way,
-		// but if it does or if we can estimate, we should track it.
-		// For embeddings, it's usually just input tokens.
-		// Assuming ~1.3 tokens per word as rough estimate if not provided, or checking response.
-		
-		// @ts-ignore - Check if usageMetadata exists on response
-		if (response.usageMetadata) {
-			// @ts-ignore
-			const usage = response.usageMetadata;
-			await trackTokenUsage({
-				context: 'nvc_knowledge_embedding',
-				model: modelName,
-				inputTokens: usage.promptTokenCount || 0,
-				outputTokens: 0,
-			});
-		}
-
-		// Check both singular and plural forms (SDK might use either)
-		let values: number[] | undefined;
-		if (response.embeddings && Array.isArray(response.embeddings) && response.embeddings.length > 0) {
-			values = response.embeddings[0].values;
-		} else if ((response as any).embedding?.values) {
-			values = (response as any).embedding.values;
-		}
-
-		if (!values || !Array.isArray(values)) {
-			console.error('Response structure:', JSON.stringify(response, null, 2));
-			throw new Error('No embeddings returned from API');
-		}
-
-		return values;
+		return await generateEmbedding(formattedText);
 	} catch (error) {
 		console.error('Embedding generation failed:', error);
 		throw new Error('Failed to generate embedding');
@@ -735,22 +674,18 @@ function slugify(value: string): string {
 	return value.toLowerCase().trim().replace(/[^\w\s-]/g, '').replace(/\s+/g, '-').replace(/-+/g, '-');
 }
 
-interface GeminiLearnExtraction {
+interface LearnExtraction {
 	title: string;
 	tags: string[];
 	summary: string;
 	usedConcepts: string[];
 }
 
-import { trackTokenUsage } from './token-usage.js';
-
 /**
- * Call Gemini to extract title, tags, summary, used concepts from learn content
+ * Call the LLM to extract title, tags, summary, used concepts from learn content
  */
-async function extractLearnMetadataWithGemini(rawContent: string, language: 'de' | 'en'): Promise<GeminiLearnExtraction> {
-	const ai = getGenAIClient();
+async function extractLearnMetadataWithLLM(rawContent: string, language: 'de' | 'en'): Promise<LearnExtraction> {
 	const isGerman = language === 'de';
-	const modelName = 'gemini-2.5-flash';
 
 	const systemInstruction = isGerman
 		? `Du bist ein Experte für Gewaltfreie Kommunikation (GFK). Analysiere den gegebenen Lerninhalt und extrahiere strukturierte Metadaten.
@@ -782,73 +717,36 @@ Respond ONLY with a JSON object in the format:
 - summary: Content summary for semantic search
 - usedConcepts: NVC concepts used in the content (e.g. needs, feelings, observation, request, empathy, self-empathy)`;
 
-	const responseSchema = {
-		type: Type.OBJECT,
+	const schema = {
+		type: 'object',
 		properties: {
-			title: { type: Type.STRING, description: 'Short title (max 80 chars)' },
-			tags: { type: Type.ARRAY, items: { type: Type.STRING }, description: '3-6 keywords' },
-			summary: { type: Type.STRING, description: 'Content summary for vector search' },
-			usedConcepts: { type: Type.ARRAY, items: { type: Type.STRING }, description: 'NVC concepts used' }
+			title: { type: 'string' },
+			tags: { type: 'array', items: { type: 'string' } },
+			summary: { type: 'string' },
+			usedConcepts: { type: 'array', items: { type: 'string' } }
 		},
-		required: ['title', 'tags', 'summary', 'usedConcepts']
+		required: ['title', 'tags', 'summary', 'usedConcepts'],
+		additionalProperties: false
 	};
 
-	const result = await ai.models.generateContent({
-		model: modelName,
-		config: {
-			temperature: 0.3,
-			maxOutputTokens: 1024,
-			systemInstruction,
-			responseMimeType: 'application/json',
-			responseSchema
-		},
-		contents: [{ role: 'user', parts: [{ text: `Lerninhalt:\n\n${rawContent.substring(0, 15000)}` }] }],
-		posthogProperties: {
-			context: 'learn_metadata_extraction',
-			language
-		}
-	} as Parameters<ReturnType<typeof getGenAIClient>['models']['generateContent']>[0]);
-		
-		// Track token usage
-	if ((result as any).response?.usageMetadata) {
-		const usage = (result as any).response.usageMetadata;
-		await trackTokenUsage({
-			context: 'learn_metadata_extraction',
-			model: modelName,
-			inputTokens: usage.promptTokenCount || 0,
-			outputTokens: usage.candidatesTokenCount || 0,
-		});
-	}
-
-	const text = result.text || '{}';
-	const cleaned = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
-
-	let parsed: GeminiLearnExtraction;
+	let parsed: LearnExtraction;
 	try {
-		parsed = JSON.parse(cleaned) as GeminiLearnExtraction;
-	} catch {
-		// Fallback: try to extract JSON object from response (first { to last })
-		const start = cleaned.indexOf('{');
-		const end = cleaned.lastIndexOf('}');
-		if (start !== -1 && end > start) {
-			try {
-				parsed = JSON.parse(cleaned.slice(start, end + 1)) as GeminiLearnExtraction;
-			} catch {
-				parsed = {
-					title: cleaned.split('\n')[0]?.trim().slice(0, 80) || 'Untitled',
-					tags: [],
-					summary: rawContent.substring(0, 500),
-					usedConcepts: []
-				};
+		parsed = await chatCompleteJson<LearnExtraction>({
+			model: MODEL_FAST,
+			temperature: 0.3,
+			maxTokens: 1024,
+			context: 'learn_metadata_extraction',
+			messages: [
+				{ role: 'system', content: systemInstruction },
+				{ role: 'user', content: `Lerninhalt:\n\n${rawContent.substring(0, 15000)}` }
+			],
+			jsonSchema: {
+				name: 'learn_metadata_extraction',
+				schema
 			}
-		} else {
-			parsed = {
-				title: '',
-				tags: [],
-				summary: rawContent.substring(0, 500),
-				usedConcepts: []
-			};
-		}
+		});
+	} catch {
+		parsed = { title: '', tags: [], summary: '', usedConcepts: [] };
 	}
 
 	// Reject titles that are JSON fragments or invalid (e.g. "{", "[", empty)
@@ -874,7 +772,7 @@ Respond ONLY with a JSON object in the format:
 
 /**
  * Sync learn section content from PocketBase to nvc_knowledge vector DB.
- * Fetches topics + topicVersions from PocketBase, sends content to Gemini for metadata extraction,
+ * Fetches topics + topicVersions from PocketBase, sends content to the LLM for metadata extraction,
  * then saves to nvc_knowledge with title, tags, summary, used concepts.
  */
 export async function syncLearnContentToNVCKnowledge(): Promise<{
@@ -953,7 +851,7 @@ export async function syncLearnContentToNVCKnowledge(): Promise<{
 		const lang = ((getField(version, 'language') || 'de') as string).toLowerCase().startsWith('de') ? 'de' : 'en';
 
 		try {
-			const extracted = await extractLearnMetadataWithGemini(fullContent, lang as 'de' | 'en');
+			const extracted = await extractLearnMetadataWithLLM(fullContent, lang as 'de' | 'en');
 			const allTags = [...new Set([...extracted.tags, ...extracted.usedConcepts, 'learn', topicSlug])].filter(Boolean);
 
 			const input: CreateNVCKnowledgeInput = {

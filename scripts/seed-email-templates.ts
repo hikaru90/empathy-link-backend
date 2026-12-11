@@ -17,7 +17,7 @@ async function main() {
   // The template content from src/lib/auth.ts, escaped for insertion
   // Note: We use ${userName}, ${verificationUrl}, ${year} as variables for the template system
   const templateName = 'verification_email';
-  const templateSubject = 'Bestätige deine E-Mail-Adresse - Empathy-Link';
+  const templateSubject = 'Bestätige deine E-Mail-Adresse - pause';
   
   const templateContent = `
 <!DOCTYPE html>
@@ -25,7 +25,7 @@ async function main() {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Empathy Link</title>
+  <title>pause</title>
   <style>
     body { margin: 0; padding: 0; background-color: #ECECDE; font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; color: #021212; line-height: 1.6; }
     .container { max-width: 600px; margin: 0 auto; padding: 20px; }
@@ -55,13 +55,13 @@ async function main() {
 <body>
   <div class="container">
     <div style="width:100%; text-align: center; margin-bottom: 20px;">
-      <img src="https://fsowkw4soogsgw08c0o8w8ws.clustercluster.de/public/logo.png" alt="Empathy Link" width="192" height="192" style="display:inline-block;vertical-align: middle;">
+      <img src="https://fsowkw4soogsgw08c0o8w8ws.clustercluster.de/public/logo.png" alt="pause" width="192" height="192" style="display:inline-block;vertical-align: middle;">
     </div>
     
     <div class="card">
       <p class="greeting">Hallo \${userName}!</p>
       <p>
-        Vielen Dank für deine Registrierung bei Empathy Link. Um dein Konto zu aktivieren, 
+        Vielen Dank für deine Registrierung bei pause. Um dein Konto zu aktivieren, 
         bitte bestätige deine E-Mail-Adresse, indem du auf den folgenden Button klickst:
       </p>
       
@@ -85,7 +85,7 @@ async function main() {
     </div>
     
     <div class="footer">
-      <p>&copy; \${year} Empathy Link. Alle Rechte vorbehalten.</p>
+      <p>&copy; \${year} pause. Alle Rechte vorbehalten.</p>
     </div>
   </div>
 </body>

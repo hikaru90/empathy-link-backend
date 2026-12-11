@@ -13,7 +13,7 @@ npm install --prefix dashboard
 npm run dashboard:dev
 ```
 
-The dashboard is served by the backend at http://localhost:4000 when you run `npm run dev`. Run `npm run dashboard:dev` to watch and rebuild on changes.
+The dashboard is served by the backend at port 4000 when you run `npm run dev`. Run `npm run dashboard:dev` to watch and rebuild on changes.
 
 ## Building
 

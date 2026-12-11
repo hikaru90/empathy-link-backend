@@ -4,17 +4,66 @@ import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { chats as chatsTable, feelings as feelingsTable, user as userTable } from '../../drizzle/schema.js';
 import { decryptChatHistory, encryptChatHistory, type HistoryEntry } from '../lib/encryption.js';
-import { getAiResponseWithRetry, analyzePathSwitchingIntent, type PathSwitchAnalysis } from '../lib/gemini.js';
+import { getAiResponseWithRetry, analyzePathSwitchingIntent, type PathSwitchAnalysis } from '../lib/chat.js';
 import { createPathMarker, getSystemPromptForPath, type PathState, CONVERSATION_PATHS } from '../lib/paths.js';
 import { getSafetyLevel, processSafetyDetection } from '../lib/safety.js';
 import { analyzeChat, extractMemories } from '../lib/ai-tools.js';
 import { formatMemoriesForPrompt } from '../lib/memory.js';
+import { findMentionedPeople, getRelationshipContext, type RelationshipContext } from '../lib/graph.js';
 import { getToolCalls, executeTools, formatToolResults } from '../lib/tool-caller.js';
 import { getLearnPath } from '../lib/nvc-knowledge.js';
 import { canUseTokens } from '../lib/token-usage.js';
 
 const db = drizzle(process.env.DATABASE_URL!);
 const bullshift = new Hono();
+
+/**
+ * Format relationship context (from the people/graph system) as a German
+ * prompt block. Only sections with content are included; returns '' when
+ * there is nothing to show so the system prompt stays unchanged.
+ */
+function formatRelationshipContext(ctx: RelationshipContext): string {
+	const people = ctx.people || [];
+	const links = ctx.links || [];
+	if (people.length === 0) return '';
+
+	const roleLabels: Record<string, string> = {
+		partner: 'Partner*in',
+		family: 'Familie',
+		friend: 'Freund*in',
+		work: 'Arbeit',
+		authority: 'Autoritätsperson',
+		other: 'andere Person'
+	};
+
+	const lines: string[] = ['BEZIEHUNGSKONTEXT:', 'Der Nutzer hat folgende Personen erwähnt:'];
+	for (const person of people) {
+		const role = roleLabels[person.relationshipType] || person.relationshipType;
+		lines.push(`- ${person.canonicalName} (${role}):`);
+		const memories = (ctx.memoriesByPerson?.[person.id] || []).slice(0, 5);
+		for (const memory of memories) {
+			lines.push(`  * ${memory.value}`);
+		}
+	}
+
+	if (links.length > 0) {
+		lines.push('Beziehungen zwischen diesen Personen:');
+		const kindLabels: Record<string, string> = {
+			tension: 'Spannung',
+			alliance: 'Bündnis',
+			kinship: 'Verwandtschaft'
+		};
+		for (const link of links) {
+			const kind = kindLabels[link.kind] || link.kind;
+			const separator = link.kind === 'tension' ? '⚡' : '•';
+			const kindSuffix = kind ? ` (${kind})` : '';
+			const noteSuffix = link.note ? `: ${link.note}` : '';
+			lines.push(`- ${link.aName} ${separator} ${link.bName}${kindSuffix}${noteSuffix}`);
+		}
+	}
+
+	return `\n\n${lines.join('\n')}`;
+}
 
 // POST /api/ai/bullshift/initChat - Initialize a new chat session
 bullshift.post('/initChat', async (c: Context) => {
@@ -50,7 +99,7 @@ bullshift.post('/initChat', async (c: Context) => {
 
 		// Create initial history with path marker
 		const initialHistory: HistoryEntry[] = [
-			// Hidden user message to satisfy Gemini's requirement
+			// Hidden user message so history starts with a user turn
 			{
 				role: 'user',
 				parts: [{ text: '[System: Chat initialisiert]' }],
@@ -700,6 +749,19 @@ bullshift.post('/send', async (c: Context) => {
 			nvcContext += '\n**WICHTIG:** Diese Komponenten wurden bereits vom Nutzer genannt. Frage NICHT erneut danach, es sei denn, der Nutzer bringt neue Aspekte ein oder möchte etwas ändern. Nutze diese Informationen, um deine Antworten zu kontextualisieren und dem Nutzer zu zeigen, dass du dich an bereits Gesagtes erinnerst.';
 		}
 
+		// RELATIONSHIP CONTEXT: People mentioned in this message, from the people/graph system.
+		// Entirely non-fatal: on any failure the block stays empty and the chat proceeds unchanged.
+		let relationshipContextBlock = '';
+		try {
+			const mentionedPeople = await findMentionedPeople(user.id, message);
+			if (mentionedPeople.length > 0) {
+				const ctx = await getRelationshipContext(user.id, mentionedPeople.map(p => p.id));
+				relationshipContextBlock = formatRelationshipContext(ctx);
+			}
+		} catch (err) {
+			console.warn('⚠️ Relationship context unavailable (non-fatal):', err);
+		}
+
 		// Fetch full user record with preferences
 		const userWithPreferences = await db
 			.select({
@@ -733,6 +795,11 @@ bullshift.post('/send', async (c: Context) => {
 		} else if (memoryContext) {
 			// For other paths, inject memories subtly in system prompt
 			systemInstruction += `\n\n**KONTEXTWISSEN ÜBER DEN NUTZER:**\n${memoryContext}\nNutze dieses Wissen subtil und natürlich, um deine Antworten zu personalisieren. Erwähne Erinnerungen nur, wenn sie für die aktuelle Situation relevant sind.`;
+		}
+
+		// Append relationship context (people mentioned in this message, from the graph system)
+		if (relationshipContextBlock) {
+			systemInstruction += relationshipContextBlock;
 		}
 
 		// Append NVC knowledge context to system instruction

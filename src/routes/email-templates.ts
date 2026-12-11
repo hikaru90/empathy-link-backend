@@ -3,7 +3,7 @@ import type { Context } from 'hono';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { eq, desc } from 'drizzle-orm';
 import { emailTemplates, emailTemplateVersions } from '../../drizzle/schema.js';
-import { getAiClient, isPostHogEnabled } from '../lib/gemini.js';
+import { chatComplete, MODEL_CHAT } from '../lib/llm.js';
 import { canUseTokens } from '../lib/token-usage.js';
 
 const db = drizzle(process.env.DATABASE_URL!);
@@ -264,52 +264,43 @@ emailTemplatesRouter.post('/ai-edit', async (c: Context) => {
         const body = await c.req.json();
         const { prompt: userPrompt, currentContent, allTemplates, styleGuide } = body;
 
-        const aiClient = getAiClient();
-        
         // Context about other templates if provided
         let context = "";
         if (allTemplates && allTemplates.length > 0) {
-            context = "Here are some existing templates for context/style reference:\n" + 
+            context = "Here are some existing templates for context/style reference:\n" +
                 allTemplates.map((t: any) => `Name: ${t.name}\nSubject: ${t.subject}\nContent: ${t.content?.substring(0, 200)}...`).join("\n\n");
         }
 
-        const systemPrompt = `You are an expert email template designer and editor. 
+        const systemPrompt = `You are an expert email template designer and editor.
         Your task is to generate or modify HTML email content based on the user's request.
         Return ONLY the HTML code, no markdown formatting, no explanations.
         Ensure the HTML is responsive and compatible with major email clients.
-        
+
         ${styleGuide ? `\n\nSTRICTLY FOLLOW THIS STYLE GUIDE:\n${styleGuide}` : 'If the user asks to change the style, apply modern, clean, and professional styling.'}
-        
+
         ${context ? `\n\nUse the following context from existing templates to maintain consistency if applicable:\n${context}` : ''}`;
 
         const userMessage = `Current Content:\n${currentContent || '(New Template)'}\n\nUser Request: ${userPrompt}\n\nReturn ONLY the updated HTML.`;
 
-        const emailGenRequest: any = {
-            model: 'gemini-2.5-flash',
-            config: {
-                systemInstruction: systemPrompt,
-                temperature: 0.7,
-                maxOutputTokens: 8192,
-            },
-            contents: [{ role: 'user', parts: [{ text: userMessage }] }]
-        };
-        if (isPostHogEnabled()) emailGenRequest.posthogDistinctId = user.id;
-        const result = await aiClient.models.generateContent(emailGenRequest);
-        let response = result.text;
+        const result = await chatComplete({
+            model: MODEL_CHAT,
+            messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: userMessage }
+            ],
+            temperature: 0.7,
+            maxTokens: 8192,
+            userId: user.id,
+            context: 'email_template'
+        });
+        const response = result.text;
 
-        if (!response && result.candidates && result.candidates.length > 0) {
-            const candidate = result.candidates[0];
-            if (candidate.content && candidate.content.parts && candidate.content.parts.length > 0) {
-                response = candidate.content.parts[0].text;
-            }
-        }
-        
         if (!response) {
              throw new Error('No response from AI');
         }
 
         let cleanResponse = response;
-        
+
         // Clean up markdown code blocks if present
         if (cleanResponse.startsWith('```html')) {
             cleanResponse = cleanResponse.replace(/^```html\n/, '').replace(/\n```$/, '');

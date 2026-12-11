@@ -8,7 +8,7 @@ import { desc } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { and, eq, gte } from 'drizzle-orm';
 import { userSafetyFlags, safetyDetectionEvents } from '../../drizzle/schema.js';
-import { classifySafetyRisk } from './gemini.js';
+import { classifySafetyRisk } from './chat.js';
 
 const db = drizzle(process.env.DATABASE_URL!);
 

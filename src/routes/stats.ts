@@ -3,8 +3,10 @@ import type { Context } from 'hono';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { eq, desc, and, gte, lte, or, sql } from 'drizzle-orm';
 import { analyses, memories, user as userTable, trackedNeeds, needFillLevels, needs, blindSpots, chats } from '../../drizzle/schema.js';
-import { getAiClient, isPostHogEnabled } from '../lib/gemini.js';
+import { chatCompleteJson, MODEL_CHAT } from '../lib/llm.js';
 import { canUseTokens } from '../lib/token-usage.js';
+import { getBlindSpotContext } from '../lib/graph.js';
+import type { GraphBlindSpotContext } from '../lib/graph.js';
 
 const db = drizzle(process.env.DATABASE_URL!);
 const stats = new Hono();
@@ -136,7 +138,7 @@ stats.get('/inspirational-quote', async (c: Context) => {
 			// Return a default quote if none is stored yet
 			return c.json({
 				quote: 'Jeder Schritt auf deinem Weg zählt. Du hast bereits Mut bewiesen, indem du dich entschieden hast, dir selbst Raum zu geben.',
-				author: 'Empathy-Link',
+				author: 'pause',
 				source: 'default'
 			});
 		}
@@ -1326,9 +1328,7 @@ stats.get('/blind-spots', async (c: Context) => {
 			};
 		});
 
-		// Generate AI analysis using Gemini
-		const ai = getAiClient();
-
+		// Generate AI analysis
 		const systemPrompt = `Du bist ein einfühlsamer Coach für Gewaltfreie Kommunikation und Selbstreflexion.
 
 Analysiere die Chats, Reflexionen und Erinnerungen von ${userFirstName}, um wiederkehrende Muster und Blind Spots zu erkennen.
@@ -1395,27 +1395,44 @@ WICHTIG: Vermeide diese bereits gegebenen Muster und Ratschläge. Finde NEUE Erk
 Identifiziere wiederkehrende Muster, Blind Spots und gib hilfreiche Ratschläge für ${userFirstName}.
 Sprich ${userFirstName} DIREKT an - sage NIEMALS "der Nutzer" oder ähnliches!`;
 
-		const blindSpotRequest: any = {
-			model: 'gemini-2.5-flash',
-			config: {
-				temperature: 0.7,
-				systemInstruction: systemPrompt
+		const aiAnalysis = await chatCompleteJson<any>({
+			model: MODEL_CHAT,
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: contextMessage }
+			],
+			temperature: 0.7,
+			jsonSchema: {
+				name: 'blind_spots_analysis',
+				schema: {
+					type: 'object',
+					properties: {
+						analysis: {
+							type: 'string',
+							description: 'Eine SEHR kurze Zusammenfassung (maximal 2 Sätze), DIREKT an die Person gerichtet'
+						},
+						patterns: {
+							type: 'array',
+							description: 'Wiederkehrende Muster (maximal 8-10 Wörter pro Muster)',
+							items: { type: 'string' }
+						},
+						situations: {
+							type: 'array',
+							description: 'Situationen, in denen diese Muster auftreten (maximal 6-8 Wörter pro Situation)',
+							items: { type: 'string' }
+						},
+						advice: {
+							type: 'string',
+							description: 'Ein prägnanter Ratschlag (1-2 kurze Sätze)'
+						}
+					},
+					required: ['analysis', 'patterns', 'situations', 'advice'],
+					additionalProperties: false
+				}
 			},
-			contents: [{ role: 'user', parts: [{ text: contextMessage }] }]
-		};
-		if (isPostHogEnabled()) blindSpotRequest.posthogDistinctId = user.id;
-		const result = await ai.models.generateContent(blindSpotRequest);
-		const responseText = result.text || '{}';
-
-		// Clean the response text
-		let cleanedResponseText = responseText.trim();
-		if (cleanedResponseText.startsWith('```json')) {
-			cleanedResponseText = cleanedResponseText.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-		} else if (cleanedResponseText.startsWith('```')) {
-			cleanedResponseText = cleanedResponseText.replace(/^```\s*/, '').replace(/\s*```$/, '');
-		}
-
-		const aiAnalysis = JSON.parse(cleanedResponseText);
+			userId: user.id,
+			context: 'blind_spots_analysis'
+		});
 
 		// Store the new analysis in the database
 		const [newBlindSpot] = await db
@@ -1449,6 +1466,48 @@ Sprich ${userFirstName} DIREKT an - sage NIEMALS "der Nutzer" oder ähnliches!`;
 		return c.json({ error: 'Failed to fetch blind spots analysis' }, 500);
 	}
 });
+
+/**
+ * Serialize the structured graph context (conflict triangles, needs shared
+ * across relationships, needs per relationship role) as a German-labeled
+ * prompt section for the blind-spot analysis.
+ */
+function serializeGraphContext(graph: GraphBlindSpotContext): string {
+	const lines: string[] = ['BEZIEHUNGSGRAPH-DATEN (strukturiert):'];
+
+	if (graph.triangles.length > 0) {
+		lines.push('Spannungsdreiecke (Person A – Person B, Art, Notiz):');
+		for (const t of graph.triangles) {
+			const note = t.note ? ` — "${t.note}"` : '';
+			lines.push(`- ${t.aName} (${t.aRole}) – ${t.bName} (${t.bRole}): ${t.kind}${note}`);
+		}
+	}
+
+	if (graph.sharedNeeds.length > 0) {
+		lines.push('Geteilte Bedürfnisse über Beziehungen hinweg:');
+		for (const s of graph.sharedNeeds) {
+			const unit = s.count === 1 ? 'Erinnerung' : 'Erinnerungen';
+			lines.push(`- ${s.needName}: ${s.aName} ↔ ${s.bName} (${s.count} ${unit})`);
+		}
+	}
+
+	if (graph.roleNeeds.length > 0) {
+		lines.push('Bedürfnisse nach Beziehungsrolle:');
+		const byRole = new Map<string, string[]>();
+		for (const r of graph.roleNeeds) {
+			const entries = byRole.get(r.role) || [];
+			entries.push(`${r.needName} (${r.count})`);
+			byRole.set(r.role, entries);
+		}
+		for (const [role, entries] of byRole) {
+			lines.push(`- ${role}: ${entries.join(', ')}`);
+		}
+	}
+
+	lines.push('WICHTIG: Nutze diese strukturierten Beziehungsmuster als PRIMÄRE Evidenz für Muster und Blind Spots, insbesondere für wiederkehrende Dynamiken über Beziehungen hinweg. Kombiniere sie mit den Gesprächsanalysen und verwende die Personennamen genau so, wie sie hier genannt werden.');
+
+	return lines.join('\n');
+}
 
 // POST /api/stats/blind-spots/generate - Force generate a new blind spots analysis
 stats.post('/blind-spots/generate', async (c: Context) => {
@@ -1522,6 +1581,15 @@ stats.post('/blind-spots/generate', async (c: Context) => {
 
 		console.log(`🔄 Force generating new blind spot analysis (Admin: ${userIsAdmin})`);
 
+		// Structured graph context (non-fatal when the graph layer is unavailable)
+		let graphContext: GraphBlindSpotContext | null = null;
+		try {
+			graphContext = await getBlindSpotContext(user.id);
+		} catch (err) {
+			console.warn('⚠️ Blind-spot graph context unavailable (non-fatal):', err);
+		}
+		const hasGraph = !!graphContext && (graphContext.triangles.length > 0 || graphContext.sharedNeeds.length > 0 || graphContext.roleNeeds.length > 0);
+
 		// Fetch data for analysis
 		const userAnalyses = await db
 			.select()
@@ -1589,9 +1657,7 @@ stats.post('/blind-spots/generate', async (c: Context) => {
 			};
 		});
 
-		// Generate AI analysis using Gemini
-		const ai = getAiClient();
-
+		// Generate AI analysis
 		const systemPrompt = `Du bist ein einfühlsamer Coach für Gewaltfreie Kommunikation und Selbstreflexion.
 
 Analysiere die Chats, Reflexionen und Erinnerungen von ${userFirstName}, um wiederkehrende Muster und Blind Spots zu erkennen.
@@ -1652,32 +1718,53 @@ ${JSON.stringify(previousAnalyses, null, 2)}
 WICHTIG: Vermeide diese bereits gegebenen Muster und Ratschläge. Finde NEUE Erkenntnisse!`;
 		}
 
+		if (hasGraph && graphContext) {
+			contextMessage += '\n\n' + serializeGraphContext(graphContext);
+		}
+
 		contextMessage += `
 
 Identifiziere wiederkehrende Muster, Blind Spots und gib hilfreiche Ratschläge für ${userFirstName}.
 Sprich ${userFirstName} DIREKT an - sage NIEMALS "der Nutzer" oder ähnliches!`;
 
-		const forceBlindSpotRequest: any = {
-			model: 'gemini-2.5-flash',
-			config: {
-				temperature: 0.7,
-				systemInstruction: systemPrompt
+		const aiAnalysis = await chatCompleteJson<any>({
+			model: MODEL_CHAT,
+			messages: [
+				{ role: 'system', content: systemPrompt },
+				{ role: 'user', content: contextMessage }
+			],
+			temperature: 0.7,
+			jsonSchema: {
+				name: 'blind_spots_analysis',
+				schema: {
+					type: 'object',
+					properties: {
+						analysis: {
+							type: 'string',
+							description: 'Eine SEHR kurze Zusammenfassung (maximal 2 Sätze), DIREKT an die Person gerichtet'
+						},
+						patterns: {
+							type: 'array',
+							description: 'Wiederkehrende Muster (maximal 8-10 Wörter pro Muster)',
+							items: { type: 'string' }
+						},
+						situations: {
+							type: 'array',
+							description: 'Situationen, in denen diese Muster auftreten (maximal 6-8 Wörter pro Situation)',
+							items: { type: 'string' }
+						},
+						advice: {
+							type: 'string',
+							description: 'Ein prägnanter Ratschlag (1-2 kurze Sätze)'
+						}
+					},
+					required: ['analysis', 'patterns', 'situations', 'advice'],
+					additionalProperties: false
+				}
 			},
-			contents: [{ role: 'user', parts: [{ text: contextMessage }] }]
-		};
-		if (isPostHogEnabled()) forceBlindSpotRequest.posthogDistinctId = user.id;
-		const result = await ai.models.generateContent(forceBlindSpotRequest);
-		const responseText = result.text || '{}';
-
-		// Clean the response text
-		let cleanedResponseText = responseText.trim();
-		if (cleanedResponseText.startsWith('```json')) {
-			cleanedResponseText = cleanedResponseText.replace(/^```json\s*/, '').replace(/\s*```$/, '');
-		} else if (cleanedResponseText.startsWith('```')) {
-			cleanedResponseText = cleanedResponseText.replace(/^```\s*/, '').replace(/\s*```$/, '');
-		}
-
-		const aiAnalysis = JSON.parse(cleanedResponseText);
+			userId: user.id,
+			context: 'blind_spots_analysis'
+		});
 
 		// Store the new analysis in the database
 		const [newBlindSpot] = await db

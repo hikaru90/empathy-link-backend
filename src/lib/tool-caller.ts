@@ -1,9 +1,8 @@
 /**
- * Custom Tool Caller - Orchestrates tool calling using Gemini 2.5 with JSON structured output
+ * Custom Tool Caller - Orchestrates tool calling via OpenRouter with JSON structured output
  */
 
-import { getAiClient } from './gemini.js';
-import { Type } from '@google/genai';
+import { chatCompleteJson, MODEL_FAST } from './llm.js';
 import { TOOL_REGISTRY, getToolDefinition, isValidTool, isIndependentTool, type ToolCall, type ToolResult } from './tools/index.js';
 
 export interface ToolCallRequest {
@@ -23,12 +22,9 @@ export interface ToolCallResponse {
 }
 
 /**
- * Get tool calls from AI using Gemini 2.5 with JSON structured output
+ * Get tool calls from AI with JSON structured output
  */
-import { trackTokenUsage } from './token-usage.js';
-
 export async function getToolCalls(request: ToolCallRequest): Promise<ToolCallResponse> {
-	const ai = getAiClient();
 	const locale = request.context?.locale || 'de';
 	const isGerman = locale.toLowerCase().startsWith('de');
 
@@ -38,10 +34,7 @@ export async function getToolCalls(request: ToolCallRequest): Promise<ToolCallRe
 			const params = Object.entries(tool.parameters.properties || {})
 				.map(([key, schema]: [string, any]) => {
 					const required = tool.parameters.required?.includes(key) ? ' (required)' : ' (optional)';
-					const type = schema.type === Type.STRING ? 'string' : 
-					            schema.type === Type.NUMBER ? 'number' : 
-					            schema.type === Type.ARRAY ? 'array' : 
-					            schema.type === Type.OBJECT ? 'object' : 'any';
+					const type = schema.type || 'any';
 					return `    - ${key} (${type})${required}: ${schema.description || ''}`;
 				})
 				.join('\n');
@@ -101,32 +94,38 @@ Always respond with a JSON object in the following format:
 }`;
 
 	// Create JSON schema for tool call response
-	const responseSchema = {
-		type: Type.OBJECT,
-		properties: {
-			toolCalls: {
-				type: Type.ARRAY,
-				items: {
-					type: Type.OBJECT,
-					properties: {
-						tool: {
-							type: Type.STRING,
-							description: 'Name of the tool to call'
+	const jsonSchema = {
+		name: 'tool_call_response',
+		schema: {
+			type: 'object',
+			properties: {
+				toolCalls: {
+					type: 'array',
+					items: {
+						type: 'object',
+						properties: {
+							tool: {
+								type: 'string',
+								description: 'Name of the tool to call'
+							},
+							params: {
+								type: 'object',
+								additionalProperties: true,
+								description: 'Parameters for the tool'
+							}
 						},
-						params: {
-							type: Type.OBJECT,
-							description: 'Parameters for the tool'
-						}
-					},
-					required: ['tool', 'params']
+						required: ['tool', 'params'],
+						additionalProperties: false
+					}
+				},
+				reasoning: {
+					type: 'string',
+					description: 'Brief explanation of why these tools are needed'
 				}
 			},
-			reasoning: {
-				type: Type.STRING,
-				description: 'Brief explanation of why these tools are needed'
-			}
-		},
-		required: ['toolCalls']
+			required: ['toolCalls'],
+			additionalProperties: false
+		}
 	};
 
 	// Build context message
@@ -144,57 +143,31 @@ Always respond with a JSON object in the following format:
 	console.log('🔧 Requesting tool calls from AI...');
 	console.log('📝 User message:', request.message.substring(0, 100));
 
-	const modelName = 'gemini-2.5-flash-lite';
-	const result = await ai.models.generateContent({
-		model: modelName,
-		config: {
-			temperature: 0.3,
-			maxOutputTokens: 1024,
-			systemInstruction,
-			responseMimeType: 'application/json',
-			responseSchema
-		},
-		contents: [{ role: 'user', parts: [{ text: prompt }] }],
-		posthogDistinctId: request.context?.userId,
-		posthogProperties: {
-			context: 'tool_call_router',
-			chatId: request.context?.chatId
-		}
-	});
-	
-	// Track token usage
-	if ((result as any).response?.usageMetadata) {
-		const usage = (result as any).response.usageMetadata;
-		await trackTokenUsage({
-			userId: request.context?.userId, // Assuming userId might be in context
-			chatId: request.context?.chatId, // Assuming chatId might be in context
-			context: 'tool_call_router',
-			model: modelName,
-			inputTokens: usage.promptTokenCount || 0,
-			outputTokens: usage.candidatesTokenCount || 0,
-		});
-	}
-
-	const responseText = result.text || '{}';
-
-	console.log('📥 Tool call response:', responseText);
-
-	// Parse JSON response
+	// Parse JSON response (chatCompleteJson enforces the schema and parses leniently)
 	let parsed: ToolCallResponse;
 	try {
-		const cleaned = responseText.trim();
-		const jsonText = cleaned.startsWith('```json') 
-			? cleaned.replace(/^```json\s*/, '').replace(/\s*```$/, '')
-			: cleaned.startsWith('```')
-			? cleaned.replace(/^```\s*/, '').replace(/\s*```$/, '')
-			: cleaned;
-		
-		parsed = JSON.parse(jsonText);
+		parsed = await chatCompleteJson<ToolCallResponse>({
+			messages: [
+				{ role: 'system', content: systemInstruction },
+				{ role: 'user', content: prompt }
+			],
+			model: MODEL_FAST,
+			temperature: 0.3,
+			maxTokens: 1024,
+			context: 'tool_call_router',
+			userId: request.context?.userId,
+			chatId: request.context?.chatId,
+			jsonSchema
+		});
 	} catch (error) {
-		console.error('❌ Failed to parse tool call response:', error);
-		console.error('Raw response:', responseText);
-		return { toolCalls: [], reasoning: 'Failed to parse AI response' };
+		if (error instanceof Error && error.message.includes('Failed to parse JSON')) {
+			console.error('❌ Failed to parse tool call response:', error);
+			return { toolCalls: [], reasoning: 'Failed to parse AI response' };
+		}
+		throw error;
 	}
+
+	console.log('📥 Tool call response:', JSON.stringify(parsed));
 
 	// Validate tool calls
 	if (!parsed.toolCalls || !Array.isArray(parsed.toolCalls)) {
