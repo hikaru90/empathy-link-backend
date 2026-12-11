@@ -5,8 +5,7 @@ import { and, eq, sum, gte } from 'drizzle-orm';
 
 // Pricing per 1M tokens (adjust as needed)
 const PRICING = {
-	'typesafe/jev-router': { input: 1.0, output: 3.0 }, // router pricing is dynamic; rough estimate
-	'qwen/qwen3-30b-a3b-instruct-2507': { input: 0.10, output: 0.30 },
+	'deepseek/deepseek-v4.1-flash': { input: 0.12, output: 0.48 },
 	'default': { input: 0.10, output: 0.40 }
 };
 

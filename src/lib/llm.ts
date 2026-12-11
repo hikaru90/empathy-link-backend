@@ -1,8 +1,8 @@
 /**
  * OpenRouter LLM client (OpenAI-compatible chat completions).
  * All chat/analysis calls go through here. Models are configurable via env:
- *   LLM_MODEL_CHAT       - main coach chat, chat analysis, blind spots (default: typesafe/jev-router)
- *   LLM_MODEL_FAST       - extraction/classification/router tasks (default: qwen/qwen3-30b-a3b-instruct-2507)
+ *   LLM_MODEL_CHAT       - main coach chat, chat analysis, blind spots (default: deepseek/deepseek-v4.1-flash)
+ *   LLM_MODEL_FAST       - extraction/classification/router tasks (default: deepseek/deepseek-v4.1-flash)
  *   LLM_MODEL_TRANSCRIBE - speech-to-text (default: qwen/qwen3-asr-1.7b)
  */
 
@@ -12,8 +12,8 @@ import { trackTokenUsage } from './token-usage.js';
 
 export const OPENROUTER_BASE_URL = (process.env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/$/, '');
 
-export const MODEL_CHAT = process.env.LLM_MODEL_CHAT || 'typesafe/jev-router';
-export const MODEL_FAST = process.env.LLM_MODEL_FAST || 'qwen/qwen3-30b-a3b-instruct-2507';
+export const MODEL_CHAT = process.env.LLM_MODEL_CHAT || 'deepseek/deepseek-v4.1-flash';
+export const MODEL_FAST = process.env.LLM_MODEL_FAST || 'deepseek/deepseek-v4.1-flash';
 export const MODEL_TRANSCRIBE = process.env.LLM_MODEL_TRANSCRIBE || 'qwen/qwen3-asr-1.7b';
 
 export interface ChatMessage {
